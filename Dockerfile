@@ -2,7 +2,7 @@
 
 # ---- Stage 1: server dependencies -----------------------------------------
 # Installed with devDependencies so the `postinstall` (patch-package) step can
-# apply patches/sdcp+0.5.4.patch to node_modules/sdcp, and so the `dev` stage
+# apply the patches/sdcp+0.5.4+*.patch files to node_modules/sdcp, and so the `dev` stage
 # below (which needs jest/supertest/vite etc.) can reuse this layer instead of
 # repeating the apt-get/npm ci work.
 FROM node:22-bookworm-slim AS deps

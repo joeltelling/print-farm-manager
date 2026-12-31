@@ -48,7 +48,7 @@ index 1d961e1..d762c69 100644
  
  		if (debug) console.log('Broadcasting discovery message...');
 diff --git a/node_modules/sdcp/SDCPPrinterWS.js b/node_modules/sdcp/SDCPPrinterWS.js
-index 72f92a0..13d2ba3 100644
+index 603ba5d..13d2ba3 100644
 --- a/node_modules/sdcp/SDCPPrinterWS.js
 +++ b/node_modules/sdcp/SDCPPrinterWS.js
 @@ -80,7 +80,7 @@ class SDCPPrinterWS extends require("./SDCPPrinter")
@@ -60,13 +60,3 @@ index 72f92a0..13d2ba3 100644
  			{
  				if (err) return Callback(err);
  				this.Connect(MainboardIP, Callback);
-@@ -102,9 +102,7 @@ class SDCPPrinterWS extends require("./SDCPPrinter")
- 		}
- 
- 		var Printer = this;
--		console.log(Printer);
- 		this.#Websocket = new WebSocket(`ws://${MainboardIP}:3030/websocket`, {timeout: 5000});
--		console.log(this.#Websocket);
- 		this.#Websocket.on('open', ()=>
- 		{
- 			if (debug) console.log(`Websocket connected to ${this.#Websocket._socket.remoteAddress}:${this.#Websocket._socket.remotePort}`);
