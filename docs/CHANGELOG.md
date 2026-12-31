@@ -2,13 +2,13 @@
 
 ---
 
-## 2026-07-16: configurable Moonraker port for the Klipper connector
+## 2026-12-31: configurable Moonraker port for the Klipper connector
 
 The Klipper driver hardcoded Moonraker's port as 7125 for every printer, so an operator running multiple Klipper/Moonraker instances behind one host (for example several mainboards bridged through a single Raspberry Pi) had no way to reach any instance but the one on the default port.
 
 Fixed by letting the printer's IP field optionally carry a `host:port` suffix, exactly like the existing OctoPrint driver already does. If no port is given, the driver still defaults to 7125, so every existing Klipper printer and G-code keeps working unchanged with no action required.
 
-Driver-only change: the Moonraker query, upload, and cancel request logic are untouched, only how the target URL is assembled. Implemented from the existing driver contract and covered by mocked tests (default port, custom port, and custom port combined with a stray `http://` prefix); not separately re-validated against real Klipper hardware beyond the existing mocked suite, since the underlying protocol calls did not change.
+Driver-only change: the Moonraker query, upload, and cancel request logic are untouched, only how the target URL is assembled. Implemented from the existing driver contract and covered by mocked tests (default port, custom port, and custom port combined with a stray `http://` prefix); not yet validated on hardware with a non-default port. The underlying protocol calls did not change, and Moonraker's own `[server]` `port` option (default 7125) is what makes a second instance on the same host listen elsewhere.
 
 ### Changes
 - `server/drivers/klipper.js`: renamed `PORT` to `DEFAULT_PORT`; `base()` now parses an optional `:port` suffix off the cleaned `ip` field and falls back to `DEFAULT_PORT` when absent.
@@ -16,6 +16,10 @@ Driver-only change: the Moonraker query, upload, and cancel request logic are un
 - `client/src/pages/Settings.jsx`: reworded the Klipper `CREDENTIAL_HELP` text to document the default port and the host:port override.
 - `docs/installation.md`: updated the Klipper credentials table row to mention the host:port override.
 - `docs/driver-authoring.md`: updated the `printer.ip` contract row and the Klipper reference-implementation row to describe the default-plus-override pattern instead of a purely fixed port.
+- `docs/multi-brand.md`: the Klipper row in the supported-brands table now says default port 7125, overridable with host:port in the ip field.
+
+---
+
 ## 2026-12-31: dependency security pass, including the react-router v7 upgrade
 
 A triage of the Dependabot backlog after the open-source release found 45 open alerts on main (3 critical, 17 high). Each open Dependabot PR was checked against how this app uses the package, its changelog was read for breaking changes, and the merged set was run through the full server suite and a client build. Bumps that main had already covered, or that a newer bump made redundant, were closed instead of merged.
