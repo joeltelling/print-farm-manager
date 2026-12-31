@@ -120,7 +120,7 @@ export default function Jobs() {
     const force = job.status !== 'queued';
     const ok = await confirm(force ? {
       title: 'Force Cancel Job',
-      message: 'This clears the stuck job record so its part can be edited or re-queued. It does NOT stop the printer: if a print is physically running, stop it on the printer or resolve it from Fleet.',
+      message: 'This clears the stuck job record so its part can be edited or re-queued. It does NOT stop the printer: if a print is physically running, stop it on the printer. The printer is held until you Set Ready it from Fleet, and no parts are credited for this job.',
       confirmLabel: 'Force Cancel',
       danger: true,
     } : {

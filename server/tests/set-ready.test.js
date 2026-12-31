@@ -17,6 +17,7 @@
 const request  = require('supertest');
 const express  = require('express');
 const Database = require('better-sqlite3');
+const confirmCount = require('../confirmCount');
 
 // ── Minimal express app that replicates the set-ready route ──────────────────
 
@@ -82,10 +83,7 @@ function makeApp(db, scheduler = { scheduleForPrinter: jest.fn(), startedAt: 0 }
             SELECT * FROM jobs WHERE printer_id = ? AND status = 'failed' AND finished_at > ?
             ORDER BY finished_at DESC LIMIT 1
           `).get(printer.id, scheduler.startedAt)
-        || db.prepare(`
-            SELECT * FROM jobs WHERE printer_id = ? AND status = 'cancelled'
-            ORDER BY finished_at DESC LIMIT 1
-          `).get(printer.id);
+        || confirmCount.stoppedJobToCredit(db, printer.id); // same shared rule as server/index.js
 
       if (activeJob) {
         const creditQty = (confirmed_qty != null && !isNaN(parseInt(confirmed_qty, 10)))
@@ -172,7 +170,8 @@ function makeDb() {
       part_id INTEGER NOT NULL, printer_id INTEGER NOT NULL,
       gcode_id INTEGER NOT NULL, parts_per_plate INTEGER NOT NULL,
       status TEXT DEFAULT 'queued',
-      started_at INTEGER, finished_at INTEGER, created_at INTEGER NOT NULL
+      started_at INTEGER, finished_at INTEGER, created_at INTEGER NOT NULL,
+      force_cancelled INTEGER DEFAULT 0
     );
   `);
   return db;
@@ -209,20 +208,21 @@ function seedGcode(db, partId) {
   ).run(partId, now).lastInsertRowid;
 }
 
-function seedJob(db, printerId, partId, gcodeId, jobStatus = 'finished', { partsPerPlate = 4, startedAt, finishedAt } = {}) {
+function seedJob(db, printerId, partId, gcodeId, jobStatus = 'finished', { partsPerPlate = 4, startedAt, finishedAt, createdAt, forceCancelled = 0 } = {}) {
   const now = Date.now();
   // Mirror production: _handlePrinterUnavailable stamps finished_at when it
   // marks a job failed. Recovery tests depend on this so the session-gating
   // check (finished_at > scheduler.startedAt) sees a non-null value.
   const defaultFinishedAt = (jobStatus === 'finished' || jobStatus === 'failed') ? now : null;
   return db.prepare(
-    `INSERT INTO jobs (printer_id, part_id, gcode_id, parts_per_plate, status, started_at, finished_at, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO jobs (printer_id, part_id, gcode_id, parts_per_plate, status, started_at, finished_at, created_at, force_cancelled)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     printerId, partId, gcodeId, partsPerPlate, jobStatus,
     startedAt ?? now - 3600_000,
     finishedAt ?? defaultFinishedAt,
-    now - 3600_000,
+    createdAt ?? now - 3600_000,
+    forceCancelled,
   ).lastInsertRowid;
 }
 
@@ -742,5 +742,54 @@ describe('set-ready — stopped printer (cancelled job newer than old finished j
     // Normal delta path against the finished job: 4 + (3 - 4) = 3
     const part = db.prepare('SELECT completed_qty FROM parts WHERE id = ?').get(partId);
     expect(part.completed_qty).toBe(3);
+  });
+});
+
+// Regression: a job force-cancelled from the Jobs page (DELETE /api/jobs/:id?force=true)
+// looked exactly like a print stopped on the printer's screen, so Set Ready credited it.
+// Real scenario: an upload fails, the printer is held, the operator force-cancels the
+// stuck row, then presses Set Ready. Nothing printed, but parts_per_plate was credited.
+describe('set-ready: force-cancelled job is never credited', () => {
+  function seedForceCancelled(db, { withOlderStopped = false } = {}) {
+    const printerId = seedPrinter(db, { name: `P_force_${Date.now()}_${Math.random()}` });
+    const projectId = seedProject(db);
+    const partId    = seedPart(db, projectId, { completedQty: 4 });
+    const gcodeId   = seedGcode(db, partId);
+    if (withOlderStopped) {
+      seedJob(db, printerId, partId, gcodeId, 'cancelled', {
+        finishedAt: Date.now() - 7200_000, createdAt: Date.now() - 9000_000,
+      });
+    }
+    const jobId = seedJob(db, printerId, partId, gcodeId, 'cancelled', {
+      startedAt: null, finishedAt: Date.now() - 60_000, createdAt: Date.now() - 600_000, forceCancelled: 1,
+    });
+    return { printerId, partId, jobId };
+  }
+
+  test('Set Ready with no count credits nothing and leaves the job cancelled', async () => {
+    const db = makeDb();
+    const { printerId, partId, jobId } = seedForceCancelled(db);
+    const scheduler = { scheduleForPrinter: jest.fn(), startedAt: 0 };
+
+    await request(makeApp(db, scheduler)).post(`/api/printers/${printerId}/set-ready`).send({});
+
+    expect(db.prepare('SELECT completed_qty FROM parts WHERE id = ?').get(partId).completed_qty).toBe(4);
+    expect(db.prepare('SELECT status FROM jobs WHERE id = ?').get(jobId).status).toBe('cancelled');
+    expect(db.prepare('SELECT is_held FROM printers WHERE id = ?').get(printerId).is_held).toBe(0);
+    expect(scheduler.scheduleForPrinter).toHaveBeenCalled();
+  });
+
+  test('a typed count is not credited either', async () => {
+    const db = makeDb();
+    const { printerId, partId } = seedForceCancelled(db);
+    await request(makeApp(db)).post(`/api/printers/${printerId}/set-ready`).send({ confirmed_qty: 4 });
+    expect(db.prepare('SELECT completed_qty FROM parts WHERE id = ?').get(partId).completed_qty).toBe(4);
+  });
+
+  test('an older stopped job behind it is not credited instead', async () => {
+    const db = makeDb();
+    const { printerId, partId } = seedForceCancelled(db, { withOlderStopped: true });
+    await request(makeApp(db)).post(`/api/printers/${printerId}/set-ready`).send({});
+    expect(db.prepare('SELECT completed_qty FROM parts WHERE id = ?').get(partId).completed_qty).toBe(4);
   });
 });

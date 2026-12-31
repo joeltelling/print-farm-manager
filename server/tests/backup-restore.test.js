@@ -100,7 +100,8 @@ beforeEach(() => {
       status           TEXT DEFAULT 'queued',
       started_at       INTEGER,
       finished_at      INTEGER,
-      created_at       INTEGER NOT NULL
+      created_at       INTEGER NOT NULL,
+      force_cancelled  INTEGER NOT NULL DEFAULT 0
     );
     CREATE TABLE printer_events (
       id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -259,6 +260,35 @@ describe('Backup export/restore — column round-trip regression', () => {
       expect(gcode.required_color).toBe('Red');
     } finally {
       fs.unlinkSync(backupFile);
+    }
+  });
+
+  // jobs.force_cancelled (2026-12-31) is what stops Set Ready crediting a force-cancelled
+  // job. A restore that dropped it would turn those jobs creditable again.
+  test('jobs.force_cancelled round-trips, and an older backup without it restores as 0', async () => {
+    const now = Date.now();
+    db.prepare(`
+      INSERT INTO jobs (part_id, printer_id, gcode_id, parts_per_plate, status, started_at, finished_at, created_at, force_cancelled)
+      VALUES (1, 1, 1, 4, 'cancelled', NULL, ?, ?, 1)
+    `).run(now, now - 1000);
+    const exportRes = await request(app).get('/api/backup');
+    expect(exportRes.body.jobs[0].force_cancelled).toBe(1);
+
+    const backupFile = writeTempBackupFile(exportRes.body);
+    const older = JSON.parse(JSON.stringify(exportRes.body));
+    delete older.jobs[0].force_cancelled;
+    const olderFile = backupFile.replace(/\.json$/, '-older.json');
+    fs.writeFileSync(olderFile, JSON.stringify(older));
+    try {
+      db.prepare('UPDATE jobs SET force_cancelled = 0').run();
+      expect((await request(app).post('/api/backup/restore').attach('file', backupFile)).status).toBe(200);
+      expect(db.prepare('SELECT force_cancelled FROM jobs WHERE id = 1').get().force_cancelled).toBe(1);
+
+      expect((await request(app).post('/api/backup/restore').attach('file', olderFile)).status).toBe(200);
+      expect(db.prepare('SELECT force_cancelled FROM jobs WHERE id = 1').get().force_cancelled).toBe(0);
+    } finally {
+      fs.unlinkSync(backupFile);
+      fs.unlinkSync(olderFile);
     }
   });
 

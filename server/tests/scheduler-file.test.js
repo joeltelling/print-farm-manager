@@ -350,6 +350,11 @@ describe('_dispatchToPrinter: job force-cancelled during upload', () => {
     expect(jobId).toBeNull();
     const job = db.prepare('SELECT status FROM jobs ORDER BY id DESC LIMIT 1').get();
     expect(job.status).toBe('cancelled');
+    // The file reached the printer, so it may be printing with no job row tracking it.
+    // Hold it: the operator may already have pressed Set Ready on the force-cancel hold
+    // while this upload was still in flight, and nothing else would hold it on FINISHED.
+    expect(db.prepare('SELECT is_held FROM printers WHERE id = 1').get().is_held).toBe(1);
+    expect(notifications.add).toHaveBeenCalledWith(expect.stringMatching(/force-cancelled but its file still reached the printer/));
   });
 
   test('checkIfPrinting recovery path does not resurrect a cancelled job', async () => {
@@ -373,10 +378,10 @@ describe('_dispatchToPrinter: job force-cancelled during upload', () => {
     expect(jobId).toBeNull();
     const job = db.prepare('SELECT status FROM jobs ORDER BY id DESC LIMIT 1').get();
     expect(job.status).toBe('cancelled');
-    // The recovery path must not hold the printer either: the operator already
-    // resolved this job by cancelling it.
+    // The printer reports printing a file no job row tracks: hold it for the operator
+    // (it used to be left unheld, which let the next sweep dispatch onto that plate).
     const printer = db.prepare('SELECT is_held FROM printers WHERE id = 1').get();
-    expect(printer.is_held).toBe(0);
+    expect(printer.is_held).toBe(1);
   });
 });
 

@@ -60,11 +60,18 @@ module.exports = (db) => {
   // whose print-start command the printer silently ignored, leaving a job
   // 'printing' forever against an idle machine (and blocking part deletion).
   //
-  // Force-cancel only touches the job row. It never credits completed_qty (an
-  // active job has credited nothing yet), never clears a printer hold (holds are
-  // resolved by the operator through Fleet's Set Ready / Bad Print), and never
-  // contacts the printer (if a print is physically running, stop it at the
-  // printer or from Fleet; the UI confirm says exactly that).
+  // Force-cancel never credits completed_qty (an active job has credited nothing
+  // yet), never clears a printer hold, and never contacts the printer (if a print is
+  // physically running, stop it at the printer or from Fleet; the UI confirm says
+  // exactly that).
+  //
+  // It does two things besides cancelling the row, both so the operator stays in
+  // control of a printer whose physical state the farm no longer tracks:
+  //   - marks the job force_cancelled, so Set Ready can never credit it as a print
+  //     that was stopped on the printer's screen (confirmCount.stoppedJobToCredit);
+  //   - holds the printer. With the job gone, nothing else would: the next FINISHED
+  //     only holds when an active job exists, so the scheduler would dispatch onto a
+  //     bed that may still have a print on it. Set Ready releases the hold.
   router.delete('/:id', (req, res) => {
     const job = db.prepare('SELECT * FROM jobs WHERE id = ?').get(req.params.id);
     if (!job) return res.status(404).json({ error: 'Job not found' });
@@ -87,9 +94,19 @@ module.exports = (db) => {
     if (job.status === 'queued') {
       db.prepare(`UPDATE jobs SET status = 'cancelled' WHERE id = ?`).run(req.params.id);
     } else {
-      db.prepare(`UPDATE jobs SET status = 'cancelled', finished_at = ? WHERE id = ?`)
-        .run(Date.now(), req.params.id);
-      console.log(`[jobs] Job ${job.id} force-cancelled by operator (was ${job.status})`);
+      const now = Date.now();
+      db.transaction(() => {
+        db.prepare(`UPDATE jobs SET status = 'cancelled', finished_at = ?, force_cancelled = 1 WHERE id = ?`)
+          .run(now, job.id);
+        db.prepare('UPDATE printers SET is_held = 1 WHERE id = ?').run(job.printer_id);
+        // Written through this router's db rather than server/events.js, which opens the
+        // real database file on require.
+        db.prepare(
+          'INSERT INTO printer_events (printer_id, event_type, note, created_at) VALUES (?, ?, ?, ?)'
+        ).run(job.printer_id, 'job_cancelled',
+          `Job ${job.id} force-cancelled from the Jobs page (was ${job.status}); printer held until Set Ready`, now);
+      })();
+      console.log(`[jobs] Job ${job.id} force-cancelled by operator (was ${job.status}), printer ${job.printer_id} held`);
     }
     res.json({ success: true });
   });

@@ -247,17 +247,16 @@ const server = app.listen(PORT, () => {
       // session must not be credited just because the operator clicked Set Ready.
       //
       // Also check for a cancelled job (operator stopped on printer screen). No
-      // startedAt gate — a cancelled job that survived a server restart is still
-      // the right job to credit when the operator confirms it was good.
+      // startedAt gate: a cancelled job that survived a server restart is still
+      // the right job to credit when the operator confirms it was good. Force-cancelled,
+      // part-closed, and superseded cancelled jobs are excluded; see
+      // confirmCount.stoppedJobToCredit for the rules and why.
       const activeJob = printingJob
         || db.prepare(`
             SELECT * FROM jobs WHERE printer_id = ? AND status = 'failed' AND finished_at > ?
             ORDER BY finished_at DESC LIMIT 1
           `).get(printer.id, scheduler.startedAt)
-        || db.prepare(`
-            SELECT * FROM jobs WHERE printer_id = ? AND status = 'cancelled'
-            ORDER BY finished_at DESC LIMIT 1
-          `).get(printer.id);
+        || confirmCount.stoppedJobToCredit(db, printer.id);
 
       if (activeJob) {
         // OFFLINE-with-job: operator is saying "job is still running, resume" — do not

@@ -1,7 +1,65 @@
+diff --git a/node_modules/sdcp/SDCPPrinter.js b/node_modules/sdcp/SDCPPrinter.js
+index 1d961e1..d762c69 100644
+--- a/node_modules/sdcp/SDCPPrinter.js
++++ b/node_modules/sdcp/SDCPPrinter.js
+@@ -93,8 +93,9 @@ class SDCPPrinter extends EventEmitter
+ 		{
+ 			timeoutWatch = setTimeout(() =>
+ 			{
+-				return Callback(new Error('Timeout'));
+ 				timedOut = true;
++				try { client.close(); } catch (_) {}
++				return Callback(new Error('Timeout'));
+ 			}, Options.timeout);
+ 		}
+ 
+@@ -102,6 +103,14 @@ class SDCPPrinter extends EventEmitter
+ 		const discoveryMessage = 'M99999';
+ 
+ 		client.bind(() => client.setBroadcast(true));
++		client.on('error', (err) =>
++		{
++			if (timedOut) return;
++			timedOut = true;
++			if (timeoutWatch) clearTimeout(timeoutWatch);
++			try { client.close(); } catch (_) {}
++			Callback(err);
++		});
+ 		client.on('message', (msg, rinfo) =>
+ 		{
+ 			if (timedOut) return;
+@@ -117,6 +126,7 @@ class SDCPPrinter extends EventEmitter
+ 			} catch(err)
+ 			{
+ 				if (debug) console.error('    Error parsing JSON:', err);
++				try { client.close(); } catch (_) {}
+ 				return Callback(err);
+ 			}
+ 
+@@ -125,8 +135,9 @@ class SDCPPrinter extends EventEmitter
+ 
+ 			PrinterInfo.Data.Id = PrinterInfo.Id;
+ 			for (var key in PrinterInfo.Data) this[key] = PrinterInfo.Data[key];
++			timedOut = true;
++			try { client.close(); } catch (_) {}
+ 			Callback(undefined, PrinterInfo);
+-			//client.close();
+ 		});
+ 
+ 		if (debug) console.log('Broadcasting discovery message...');
 diff --git a/node_modules/sdcp/SDCPPrinterWS.js b/node_modules/sdcp/SDCPPrinterWS.js
-index 72f92a0..603ba5d 100644
+index 72f92a0..13d2ba3 100644
 --- a/node_modules/sdcp/SDCPPrinterWS.js
 +++ b/node_modules/sdcp/SDCPPrinterWS.js
+@@ -80,7 +80,7 @@ class SDCPPrinterWS extends require("./SDCPPrinter")
+ 		if (this.Id === undefined)
+ 		{
+ 			if (debug) console.log('Missing printer info. Retrieving it via broadcast...');
+-			this.Broadcast(MainboardIP, (err) =>
++			this.Broadcast(MainboardIP, {timeout: 5000}, (err) =>
+ 			{
+ 				if (err) return Callback(err);
+ 				this.Connect(MainboardIP, Callback);
 @@ -102,9 +102,7 @@ class SDCPPrinterWS extends require("./SDCPPrinter")
  		}
  

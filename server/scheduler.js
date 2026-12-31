@@ -436,7 +436,7 @@ class JobScheduler extends EventEmitter {
           `UPDATE jobs SET status = 'printing', started_at = ? WHERE id = ? AND status = 'uploading'`
         ).run(Date.now(), jobId);
         if (recovered.changes === 0) {
-          console.log(`[scheduler] ${printer.name} job ${jobId} was cancelled during upload, leaving it cancelled`);
+          this._holdForCancelledUpload(printer, jobId);
           return null;
         }
         console.log(`[scheduler] ${printer.name} upload appeared to fail but printer is printing — job ${jobId} recovered`);
@@ -462,12 +462,26 @@ class JobScheduler extends EventEmitter {
       UPDATE jobs SET status = 'printing', started_at = ? WHERE id = ? AND status = 'uploading'
     `).run(Date.now(), jobId);
     if (started.changes === 0) {
-      console.log(`[scheduler] ${printer.name} job ${jobId} was cancelled during upload, leaving it cancelled`);
+      this._holdForCancelledUpload(printer, jobId);
       return null;
     }
 
     console.log(`[scheduler] ${printer.name} ← ${candidate.filename}`);
     return jobId;
+  }
+
+  // The operator force-cancelled this job while its upload was still retrying, but the
+  // file reached the printer and it may be printing. The job stays cancelled (never
+  // resurrected), so no job row tracks this print: hold the printer, or nothing would.
+  // Force-cancel already held it, but the operator may have pressed Set Ready while the
+  // upload was in flight, and without an active job the poller does not hold on FINISHED,
+  // so the next sweep would dispatch onto the occupied bed.
+  _holdForCancelledUpload(printer, jobId) {
+    this.db.prepare('UPDATE printers SET is_held = 1 WHERE id = ?').run(printer.id);
+    notifications.add(
+      `${printer.name}: job ${jobId} was force-cancelled but its file still reached the printer. Printer held: check the bed, then Set Ready.`
+    );
+    console.warn(`[scheduler] ${printer.name} job ${jobId} was cancelled during upload, leaving it cancelled; printer held because the file reached it`);
   }
 
   // Reserve-then-upload for a single printer: combines _reserveJob and _executeUpload
