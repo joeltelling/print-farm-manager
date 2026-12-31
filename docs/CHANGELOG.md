@@ -2,6 +2,24 @@
 
 ---
 
+## 2026-12-31: configurable Moonraker port for the Klipper connector
+
+The Klipper driver hardcoded Moonraker's port as 7125 for every printer, so an operator running multiple Klipper/Moonraker instances behind one host (for example several mainboards bridged through a single Raspberry Pi) had no way to reach any instance but the one on the default port.
+
+Fixed by letting the printer's IP field optionally carry a `host:port` suffix, similar to the OctoPrint driver's host:port pattern. If no port is given, the driver still defaults to 7125, so every existing Klipper printer and G-code keeps working unchanged with no action required.
+
+Driver-only change: the Moonraker query, upload, and cancel request logic are untouched, only how the target URL is assembled. Implemented from the existing driver contract and covered by mocked tests (default port, custom port, and custom port combined with a stray `http://` prefix); not yet validated on hardware with a non-default port. The underlying protocol calls did not change, and Moonraker's own `[server]` `port` option (default 7125) is what makes a second instance on the same host listen elsewhere.
+
+### Changes
+- `server/drivers/klipper.js`: renamed `PORT` to `DEFAULT_PORT`; `base()` now parses an optional `:port` suffix off the cleaned `ip` field and falls back to `DEFAULT_PORT` when absent.
+- `server/tests/klipper-driver.test.js`: added tests for a custom port and for a custom port combined with a stripped `http://` prefix.
+- `client/src/pages/Settings.jsx`: reworded the Klipper `CREDENTIAL_HELP` text to document the default port and the host:port override.
+- `docs/installation.md`: updated the Klipper credentials table row to mention the host:port override.
+- `docs/driver-authoring.md`: updated the `printer.ip` contract row and the Klipper reference-implementation row to describe the default-plus-override pattern instead of a purely fixed port.
+- `docs/multi-brand.md`: the Klipper row in the supported-brands table now says default port 7125, overridable with host:port in the ip field.
+
+---
+
 ## 2026-12-31: G-code upload: harden filename handling and add upload limits
 
 The upload handler named the on-disk file `Date.now() + '_' + file.originalname`. The current stack routes multipart filenames through Busboy with `preservePath` unset (default `false`), which reduces a path-bearing filename to its basename before `file.originalname` is set, so the previous code was not writing outside `GCODE_DIR`. This adds `path.basename` in the filename callback as defense-in-depth, so the guarantee holds locally rather than relying on that transitive default, and adds multer `limits` (500 MB, one file per request) which the endpoint previously lacked. An over-limit upload returns `400` with multer's own message (the route's existing multer error handling), and multer removes the partial file. (Contributed by Graloth in #12.)

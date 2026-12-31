@@ -69,7 +69,7 @@ Each connector family covers all printer models that share the same protocol:
 |---|---|---|
 | **Prusa Link** | PrusaLink REST API (HTTP polling) | MK4, XL, and any future Prusa models |
 | **Elegoo SDCP** | SDCP WebSocket V3.0.0 (port 3030) | Centauri Carbon, Centauri Carbon 2 |
-| **Klipper (Moonraker)** | Moonraker REST API (HTTP polling, port 7125) | Voron and any Klipper-firmware printer |
+| **Klipper (Moonraker)** | Moonraker REST API (HTTP polling, default port 7125, overridable with host:port in the ip field) | Voron and any Klipper-firmware printer |
 | **OctoPrint** | OctoPrint REST API (HTTP polling, operator-supplied port) | Any printer running OctoPrint/OctoPi |
 
 The `printer.type` DB column stores the connector identifier (`prusa`, `elegoo-centauri`, `bambu`, `klipper`, or `octoprint`). The model column (`centauri-carbon`, etc.) is used only for display grouping in the UI.
