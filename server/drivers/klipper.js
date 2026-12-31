@@ -12,10 +12,10 @@ const FormData = require('form-data');
 const DEFAULT_PORT = 7125;
 
 function base(printer) {
-  // The ip field holds a host, optionally with a ":port" suffix (e.g. 192.168.1.50:7126).
+  // The ip field holds a host, optionally with a ":port" suffix (e.g. 192.168.1.50:7126), so
+  // several Moonraker instances can share one host.
   // Strip any accidental protocol prefix or trailing slashes before parsing it.
   const cleaned = printer.ip.replace(/^https?:\/\//, '').replace(/\/+$/, '');
-  // Optional ":port" suffix lets multiple Moonraker instances share one host.
   const match = cleaned.match(/^(.+):(\d+)$/);
   const host = match ? match[1] : cleaned;
   const port = match ? match[2] : DEFAULT_PORT;

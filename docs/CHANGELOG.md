@@ -6,7 +6,7 @@
 
 The Klipper driver hardcoded Moonraker's port as 7125 for every printer, so an operator running multiple Klipper/Moonraker instances behind one host (for example several mainboards bridged through a single Raspberry Pi) had no way to reach any instance but the one on the default port.
 
-Fixed by letting the printer's IP field optionally carry a `host:port` suffix, exactly like the existing OctoPrint driver already does. If no port is given, the driver still defaults to 7125, so every existing Klipper printer and G-code keeps working unchanged with no action required.
+Fixed by letting the printer's IP field optionally carry a `host:port` suffix, similar to the OctoPrint driver's host:port pattern. If no port is given, the driver still defaults to 7125, so every existing Klipper printer and G-code keeps working unchanged with no action required.
 
 Driver-only change: the Moonraker query, upload, and cancel request logic are untouched, only how the target URL is assembled. Implemented from the existing driver contract and covered by mocked tests (default port, custom port, and custom port combined with a stray `http://` prefix); not yet validated on hardware with a non-default port. The underlying protocol calls did not change, and Moonraker's own `[server]` `port` option (default 7125) is what makes a second instance on the same host listen elsewhere.
 
