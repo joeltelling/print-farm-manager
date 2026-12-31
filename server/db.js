@@ -276,6 +276,11 @@ if (gcodeIdCol && gcodeIdCol.notnull === 1) {
   `);
 }
 
+// Marks a job the operator force-cancelled from the Jobs page (DELETE /api/jobs/:id?force=true).
+// Set Ready never credits such a job (see confirmCount.stoppedJobToCredit). Added after the
+// rebuild above, which copies rows with SELECT * into a fixed 9-column table.
+try { db.exec('ALTER TABLE jobs ADD COLUMN force_cancelled INTEGER NOT NULL DEFAULT 0'); } catch (_) {}
+
 // Backfill decommission events for printers that were decommissioned before the
 // printer_events table existed. Runs once per printer (checked via event absence).
 // Uses decommissioned_at as the event timestamp so the timeline is accurate.

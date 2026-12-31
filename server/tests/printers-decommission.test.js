@@ -69,7 +69,8 @@ beforeAll(() => {
       status          TEXT DEFAULT 'queued',
       started_at      INTEGER,
       finished_at     INTEGER,
-      created_at      INTEGER NOT NULL
+      created_at      INTEGER NOT NULL,
+      force_cancelled INTEGER NOT NULL DEFAULT 0
     );
     CREATE TABLE printer_models (
       model_id  TEXT PRIMARY KEY,
@@ -519,6 +520,30 @@ describe('mark-job-failure deducts what the job actually credited', () => {
     expect(rows.map(r => [r.source, r.delta])).toEqual([
       ['print_finished', 4], ['operator_adjust', -1], ['marked_failed', -3],
     ]);
+  });
+
+  // Regression: a force-cancelled job stays 'cancelled' after Set Ready releases its hold.
+  // Bad Print looked for the newest cancelled job of any age before finished jobs, so a
+  // later bad plate on the same printer marked that stale row failed and kept its credit.
+  test('a stale cancelled job does not shadow the newer finished plate being rejected', async () => {
+    const partId    = seedPart(seedProject(), 20, 6);
+    const gcodeId   = seedGcode(partId);
+    const printerId = seedPrinter({ name: `Printer_stale_cancel_${Date.now()}` });
+    const now = Date.now();
+    const staleId = db.prepare(`
+      INSERT INTO jobs (printer_id, part_id, gcode_id, parts_per_plate, status, started_at, finished_at, created_at, force_cancelled)
+      VALUES (?, ?, ?, 4, 'cancelled', NULL, ?, ?, 1)
+    `).run(printerId, partId, gcodeId, now - 7000000, now - 7200000).lastInsertRowid;
+    const badId = seedJob(printerId, partId, gcodeId, 'finished', 4);
+    const bad = db.prepare('SELECT * FROM jobs WHERE id = ?').get(badId);
+    partLedger.adjustPartQty(db, { partId, delta: 4, source: partLedger.SOURCES.PRINT_FINISHED, job: bad });
+    expect(count(partId)).toBe(10);
+
+    const res = await request(app).post(`/api/printers/${printerId}/mark-job-failure`).send({});
+
+    expect(res.body.job_id).toBe(badId);
+    expect(count(partId)).toBe(6);
+    expect(db.prepare('SELECT status FROM jobs WHERE id = ?').get(staleId).status).toBe('cancelled');
   });
 
   test('mark-job-failure on a plate confirmed as 0 good deducts nothing', async () => {

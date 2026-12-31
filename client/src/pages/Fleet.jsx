@@ -72,7 +72,12 @@ function PrinterCard({ printer, selected, onToggleSelect, onSetReady, onBadPrint
   //
   // STOPPED means the operator deliberately stopped the print mid-way, so the safe
   // default is 0 good parts; crediting a stopped plate must be an explicit choice.
-  const plateSize = printer.confirm_parts_per_plate ?? printer.last_parts_per_plate;
+  //
+  // A force-cancelled last job is never credited by Set Ready (server/confirmCount.js
+  // stoppedJobToCredit), so no count is asked for: plateSize is null, the input is
+  // hidden, and Set Ready only releases the hold.
+  const forceCancelled = printer.last_job_force_cancelled === 1 && printer.confirm_job_id == null;
+  const plateSize = forceCancelled ? null : (printer.confirm_parts_per_plate ?? printer.last_parts_per_plate);
   const prefill = printer.confirm_credited ?? plateSize;
   const [confirmedQty, setConfirmedQty] = useState(
     printer.status === 'STOPPED' ? '0'
@@ -221,6 +226,11 @@ function PrinterCard({ printer, selected, onToggleSelect, onSetReady, onBadPrint
 
       {needsConfirmation && !needsUploadConfirmation && (
         <div onClick={(e) => e.stopPropagation()} style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 4 }}>
+          {forceCancelled && (
+            <div style={{ fontSize: 11, color: '#fb923c' }}>
+              Last job was force-cancelled: no parts will be credited. Check the bed is clear, then Set Ready.
+            </div>
+          )}
           {plateSize != null && (
             <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
               <span style={{ fontSize: 11, color: '#64748b' }}>Good:</span>
