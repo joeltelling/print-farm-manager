@@ -17,6 +17,75 @@ Driver-only change: the Moonraker query, upload, and cancel request logic are un
 - `docs/installation.md`: updated the Klipper credentials table row to mention the host:port override.
 - `docs/driver-authoring.md`: updated the `printer.ip` contract row and the Klipper reference-implementation row to describe the default-plus-override pattern instead of a purely fixed port.
 - `docs/multi-brand.md`: the Klipper row in the supported-brands table now says default port 7125, overridable with host:port in the ip field.
+## 2026-12-31: G-code upload: harden filename handling and add upload limits
+
+The upload handler named the on-disk file `Date.now() + '_' + file.originalname`. The current stack routes multipart filenames through Busboy with `preservePath` unset (default `false`), which reduces a path-bearing filename to its basename before `file.originalname` is set, so the previous code was not writing outside `GCODE_DIR`. This adds `path.basename` in the filename callback as defense-in-depth, so the guarantee holds locally rather than relying on that transitive default, and adds multer `limits` (500 MB, one file per request) which the endpoint previously lacked. An over-limit upload returns `400` with multer's own message (the route's existing multer error handling), and multer removes the partial file. (Contributed by Graloth in #12.)
+
+The same defense-in-depth now covers the one other place a stored `gcodes.filename` becomes a disk path: `POST /api/projects/:id/duplicate` names each copy `<ts>_dup<id>_<filename>`. Normal uploads never produce a path-bearing `filename`, but a hand-edited or crafted backup restored through `POST /api/backup/restore` can, and a row such as `../../../evil.gcode` would previously have made the copy land outside `GCODE_DIR`. Duplicate now basenames it first.
+
+### Changes
+- `server/routes/gcodes.js`: `path.basename(file.originalname)` in the multer filename callback (defense-in-depth); added `limits: { fileSize: 500 MB, files: 1 }`. The basename is also what is stored in `gcodes.filename`. The size limit is the named constant `MAX_UPLOAD_BYTES` (exported), overridable via a third factory argument `{ maxUploadBytes }` for tests; multer is now built inside the factory to read it.
+- `server/routes/projects.js`: duplicate basenames `gcodes.filename` before building the copy's disk path.
+- `server/tests/gcodes.test.js`: assert the stored filename is always a basename, and that a second file in one request is rejected by the `files` limit specifically (multer's `Too many files`, not `upload.single`'s `Unexpected file field`, which is what main returned without the limit), with no row or file left behind.
+- `server/tests/gcodes-upload-limits.test.js` (new): an over-limit upload is rejected with `400 File too large`, creates no row, and leaves no partial file in `GCODE_DIR`.
+- `server/tests/projects-duplicate.test.js`: a traversal `filename` on a source G-code cannot place the duplicate's copy outside `GCODE_DIR`.
+- `docs/api.md`: upload filename and limit behavior, with the `400` error bodies.
+- `docs/server.md`: the gcodes factory's `options` argument.
+
+---
+
+## 2026-12-31: lockfile refresh for the remaining security advisories
+
+Clears the open Dependabot alerts that only needed a newer patch release inside the existing version ranges. No `package.json` ranges change, so nothing new is installed beyond the patched versions.
+
+- shell-quote 1.10.0 to 1.12.1 (critical advisory: command injection in `quote()`). Pulled in by `concurrently`, which only runs the `npm run dev` script.
+- qs 6.16.2 and 6.15.4 to 6.16.3, now one copy (two moderate DoS advisories). Used by Express to parse query strings, so this one reaches the running server.
+- brace-expansion 1.1.18 and 2.1.4 to 1.1.22 and 2.1.8, js-yaml 3.15.2 to 3.15.3: test tooling only (Jest).
+- client: semver 6.3.1 to 6.3.2 (build tooling only, via Babel).
+
+Still open: basic-ftp (Bambu FTP uploads), held until the new major version is tested against a real Bambu printer; and glob/minimatch inside Jest, which need a Jest release that allows glob 16 (test tooling only, never shipped).
+
+Verified with the full server suite and a client build. Supersedes Dependabot #89, #86, and #108.
+
+### Changes
+- `package-lock.json`: shell-quote, qs, brace-expansion, js-yaml patch releases.
+- `client/package-lock.json`: semver patch release (edited by hand so npm 10 would not strip the `libc` fields a newer npm wrote).
+
+---
+
+## 2026-12-31: force-cancelled jobs could be credited, and a dropped Centauri never stopped reconnecting
+
+A review of the open pull request backlog turned up three bugs already on main. An adversarial review of the fixes turned up three more close by, fixed here too.
+
+**A force-cancelled job could be credited as good parts.** Force Cancel (`DELETE /api/jobs/:id?force=true`) left the job `cancelled` with `finished_at` stamped, exactly like a print the operator stopped on the printer's screen. Set Ready's missed-finish path credited the printer's newest cancelled job with no other check. Scenario: an upload fails, the printer is held, the operator force-cancels the stuck row from the Jobs page, then presses Set Ready on Fleet. Nothing printed, but `parts_per_plate` was added to the part. The same lookup could also credit two other jobs that never finished printing: an older stopped job behind a newer one on the same printer, and an upload cancelled by force-completing its project (no `finished_at`).
+
+Set Ready now credits a cancelled job only through `confirmCount.stoppedJobToCredit()`: the printer's newest cancelled job, not force-cancelled, with `finished_at` stamped, and with no newer job on that printer. Anything else credits nothing, and an older cancelled job is never reached by falling through. The credit that remains is backed by one real event (a print the printer reported STOPPED, which the operator confirms on Fleet), and it still cannot repeat: crediting marks the job `finished`.
+
+**Force Cancel did not hold the printer.** With the job row gone, nothing held the printer (the poller only holds on FINISHED when an active job exists), so the next dispatch could go onto a bed that still had a print on it. Force Cancel now holds the printer and records a `job_cancelled` event. Set Ready releases it. Fleet shows "Last job was force-cancelled: no parts will be credited" in place of the count input. A force-cancel that lands while the upload is still in flight could still put the file on the printer after the operator had pressed Set Ready; the scheduler now holds the printer again when that upload lands, with a notification asking the operator to check the bed.
+
+**Bad Print could reject the wrong job.** `mark-job-failure` picked the printer's newest cancelled job before looking at finished ones, with no check that a newer job existed. A force-cancelled row stays `cancelled` after Set Ready, so a later Bad Print on that printer marked the stale row failed and left the bad plate's credit in place. A cancelled job is now chosen only when no newer job exists on the printer.
+
+**A dropped Elegoo Centauri Carbon connection never stopped reconnecting.** sdcp's socket close handler reconnects unless `AutoReconnect` is exactly `false`, and `dropConnection` only called `Disconnect()`. Every drop (each failed poll of an unreachable printer, and every edit, delete, or decommission) left a hidden client reconnecting every 5 s for the life of the process. Separately, `AutoReconnect` was switched on before the first connection, which makes sdcp swallow connection errors, so `getStatus` for an unreachable Centauri could hang instead of returning OFFLINE. The driver now enables auto-reconnect only after the first connection succeeds, caps each attempt at 8 s, shares one attempt between concurrent callers, discards an attempt whose printer was dropped meanwhile, and turns auto-reconnect off before disconnecting. Written from the sdcp 0.5.4 source in `node_modules/sdcp`; not yet validated on hardware.
+
+Three more Centauri problems are fixed alongside it. A status request to a printer that stopped answering never settled (it now gives up after 8 s, returns OFFLINE, and drops the connection). sdcp's UDP discovery, which runs on each first connection attempt, had no timeout and never closed its socket, so every failed poll of an unreachable Centauri leaked one socket. `patches/sdcp+0.5.4.patch` now closes that socket on every outcome and passes a 5 s timeout. A poll whose attempt was dropped mid-connect no longer tears down the newer attempt that replaced it.
+
+Verified with the full server suite and a client build. The new tests fail against the previous code. A socket-count script shows 3 UDP sockets left open after 3 failed Centauri connections before the patch, 0 after. Not yet run on the production farm, and the Centauri changes are not yet validated on hardware. The farm picks up the sdcp patch through the `npm install` that update.bat already runs.
+
+### Changes
+- `server/db.js`: additive `jobs.force_cancelled INTEGER NOT NULL DEFAULT 0`, placed after the `jobs` table rebuild that copies rows with `SELECT *`.
+- `server/routes/jobs.js`: force-cancel sets `force_cancelled = 1`, holds the printer, and writes a `job_cancelled` printer event, in one transaction. Queued cancels are unchanged.
+- `server/confirmCount.js`: new `stoppedJobToCredit()`, the single rule for which cancelled job Set Ready may credit.
+- `server/index.js`: set-ready's cancelled-job lookup uses `stoppedJobToCredit()`.
+- `server/routes/printers.js`: `GET /api/printers` adds `last_job_force_cancelled`. `mark-job-failure` picks a cancelled job only when no newer job exists on the printer.
+- `server/scheduler.js`: an upload that lands after its job was force-cancelled holds the printer and notifies the operator (`_holdForCancelledUpload`).
+- `client/src/pages/Fleet.jsx`: no count input for a force-cancelled last job, with a note instead. `client/src/pages/Jobs.jsx`: the Force Cancel confirm says the printer is held and nothing is credited.
+- `server/drivers/elegoo-centauri.js`: connection lifecycle as above (`shutdownClient`, pending-attempt map, `CONNECT_TIMEOUT_MS`, `RECONNECT_INTERVAL_MS`, `STATUS_TIMEOUT_MS`, the `CONNECTION_DROPPED` error code).
+- `patches/sdcp+0.5.4.patch`: `Broadcast` closes its UDP socket on success, timeout, socket error, and bad JSON (the timeout path also returned before marking itself timed out); `Connect` passes a 5 s discovery timeout.
+- `server/tests/confirm-count.test.js`, `set-ready.test.js`, `jobs-cancel.test.js`, `elegoo-driver.test.js`, `backup-restore.test.js`: regression tests for each bug, the new field, and the column round-tripping through backup and restore.
+- `server/tests/printers-decommission.test.js`: inline `jobs` schema gained `force_cancelled`, which `GET /api/printers` now reads; a stale cancelled job no longer shadows the finished plate Bad Print rejects.
+- `server/tests/scheduler-file.test.js`: an upload landing after force-cancel now expects the hold and notification.
+- `server/tests/set-ready-stopped-guard.test.js`: new source-level guard that set-ready picks a stopped job only through `stoppedJobToCredit()` (server/index.js cannot be imported in a test).
+- `docs/api.md`, `docs/database.md`, `docs/web-app.md`, `docs/driver-authoring.md`, `docs/multi-brand.md`: mark-job-failure's job selection, the Centauri connection notes and sdcp patch, force-cancel, Set Ready's cancelled-job rule, the new column and field, and the `dropConnection` requirement that a client cannot come back on its own.
 
 ---
 

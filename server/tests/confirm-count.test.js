@@ -48,7 +48,8 @@ beforeEach(() => {
     CREATE TABLE jobs (
       id INTEGER PRIMARY KEY AUTOINCREMENT, part_id INTEGER NOT NULL, printer_id INTEGER NOT NULL,
       gcode_id INTEGER, parts_per_plate INTEGER NOT NULL, status TEXT DEFAULT 'queued',
-      started_at INTEGER, finished_at INTEGER, created_at INTEGER NOT NULL
+      started_at INTEGER, finished_at INTEGER, created_at INTEGER NOT NULL,
+      force_cancelled INTEGER DEFAULT 0
     );
     CREATE TABLE printer_models (model_id TEXT PRIMARY KEY, label TEXT NOT NULL, connector TEXT NOT NULL);
     CREATE TABLE printer_groups (name TEXT PRIMARY KEY, created_at INTEGER NOT NULL);
@@ -77,11 +78,12 @@ function seedFinishedPlate({ name = 'MK4S_01', before = 0, ppp = 25 } = {}) {
   return { partId, printerId, jobId, job };
 }
 
-function seedJob(printerId, partId, status, { ppp = 25, startedAt = 1000, finishedAt = null } = {}) {
+function seedJob(printerId, partId, status,
+  { ppp = 25, startedAt = 1000, finishedAt = null, createdAt = 0, forceCancelled = 0 } = {}) {
   return db.prepare(`
-    INSERT INTO jobs (part_id, printer_id, parts_per_plate, status, started_at, finished_at, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, 0)
-  `).run(partId, printerId, ppp, status, startedAt, finishedAt).lastInsertRowid;
+    INSERT INTO jobs (part_id, printer_id, parts_per_plate, status, started_at, finished_at, created_at, force_cancelled)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(partId, printerId, ppp, status, startedAt, finishedAt, createdAt, forceCancelled).lastInsertRowid;
 }
 
 const count = partId => db.prepare('SELECT completed_qty FROM parts WHERE id = ?').get(partId).completed_qty;
@@ -111,6 +113,68 @@ describe('finishedConfirmTarget (set-ready normal-case job rule)', () => {
   test('is null with no finished job', () => {
     const printerId = db.prepare("INSERT INTO printers (name, created_at) VALUES ('Empty', 0)").run().lastInsertRowid;
     expect(confirmCount.finishedConfirmTarget(db, printerId)).toBeNull();
+  });
+});
+
+// ── stoppedJobToCredit ───────────────────────────────────────────────────────
+//
+// Real trigger: force-cancel (DELETE /api/jobs/:id?force=true) writes the same
+// status = 'cancelled' with finished_at stamped as a print stopped on the printer's
+// screen. Set Ready credited the newest cancelled job with no other check, so a job
+// force-cancelled after a failed upload (never printed) was credited parts_per_plate
+// on the next Set Ready. The same lookup could also credit an older stopped job that a
+// newer job had superseded, or an upload cancelled by force-completing its project.
+
+describe('stoppedJobToCredit (set-ready cancelled-job rule)', () => {
+  function seedPrinterAndPart(name = 'CC_01') {
+    db.prepare("INSERT INTO projects (name, created_at, updated_at) VALUES ('P', 0, 0)").run();
+    const projectId = db.prepare('SELECT MAX(id) AS id FROM projects').get().id;
+    const partId = db.prepare(`
+      INSERT INTO parts (project_id, name, target_qty, completed_qty, created_at, updated_at)
+      VALUES (?, 'Bracket', 1000, 0, 0, 0)
+    `).run(projectId).lastInsertRowid;
+    const printerId = db.prepare('INSERT INTO printers (name, created_at) VALUES (?, 0)').run(name).lastInsertRowid;
+    return { printerId, partId };
+  }
+
+  test('is the job stopped on the printer screen when it is the latest job', () => {
+    const { printerId, partId } = seedPrinterAndPart();
+    const stopped = seedJob(printerId, partId, 'cancelled', { finishedAt: 9000, createdAt: 100 });
+    expect(confirmCount.stoppedJobToCredit(db, printerId).id).toBe(stopped);
+  });
+
+  test('is null for a force-cancelled job (the phantom credit)', () => {
+    const { printerId, partId } = seedPrinterAndPart();
+    seedJob(printerId, partId, 'cancelled', { finishedAt: 9000, createdAt: 100, forceCancelled: 1 });
+    expect(confirmCount.stoppedJobToCredit(db, printerId)).toBeNull();
+  });
+
+  test('does not fall through to an older stopped job behind a force-cancelled one', () => {
+    const { printerId, partId } = seedPrinterAndPart();
+    seedJob(printerId, partId, 'cancelled', { finishedAt: 5000, createdAt: 100 });
+    seedJob(printerId, partId, 'cancelled', { finishedAt: 9000, createdAt: 200, forceCancelled: 1 });
+    expect(confirmCount.stoppedJobToCredit(db, printerId)).toBeNull();
+  });
+
+  test('is null for a cancelled job with no finished_at (part closed or project force-completed)', () => {
+    const { printerId, partId } = seedPrinterAndPart();
+    seedJob(printerId, partId, 'cancelled', { finishedAt: null, createdAt: 100 });
+    expect(confirmCount.stoppedJobToCredit(db, printerId)).toBeNull();
+  });
+
+  test('is null for an older stopped job superseded by a newer job on the printer', () => {
+    const { printerId, partId } = seedPrinterAndPart();
+    seedJob(printerId, partId, 'cancelled', { finishedAt: 5000, createdAt: 100 });
+    seedJob(printerId, partId, 'uploading', { startedAt: null, createdAt: 6000 });
+    expect(confirmCount.stoppedJobToCredit(db, printerId)).toBeNull();
+  });
+
+  test('ignores other printers', () => {
+    const a = seedPrinterAndPart('CC_A');
+    const b = seedPrinterAndPart('CC_B');
+    const stopped = seedJob(a.printerId, a.partId, 'cancelled', { finishedAt: 5000, createdAt: 100 });
+    seedJob(b.printerId, b.partId, 'printing', { createdAt: 6000 });
+    expect(confirmCount.stoppedJobToCredit(db, a.printerId).id).toBe(stopped);
   });
 });
 
@@ -170,6 +234,16 @@ describe('GET /api/printers confirm fields', () => {
     const res = await request(app).get('/api/printers');
     const p = res.body.find(x => x.id === printerId);
     expect(p).toMatchObject({ confirm_job_id: jobId, confirm_parts_per_plate: 25, confirm_credited: 24 });
+  });
+
+  test('last_job_force_cancelled is 1 when the most recent job was force-cancelled', async () => {
+    const { printerId, partId } = seedFinishedPlate();
+    seedJob(printerId, partId, 'cancelled', { finishedAt: 9000, createdAt: 8000, forceCancelled: 1 });
+    const other = seedFinishedPlate({ name: 'Normal' });
+
+    const res = await request(app).get('/api/printers');
+    expect(res.body.find(x => x.id === printerId)).toMatchObject({ last_job_force_cancelled: 1, confirm_job_id: null });
+    expect(res.body.find(x => x.id === other.printerId).last_job_force_cancelled).toBe(0);
   });
 
   test('an unheld printer, or one with a pending job, reports nulls', async () => {

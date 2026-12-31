@@ -103,6 +103,8 @@ app.listen(PORT, () => {
 
 Tests pass `null` (or omit the argument) for `scheduler`, so router unit tests never need a live scheduler/poller.
 
+`gcodes.js` also takes an optional third `options` argument, `{ maxUploadBytes }`, overriding the upload size limit (default `MAX_UPLOAD_BYTES`, 500 MB, also exported on the module). Production never passes it; it exists so `server/tests/gcodes-upload-limits.test.js` can exercise the limit with a 4 KB file.
+
 Each route file that needs this pattern also declares its `express.Router()` at module scope, outside the exported factory (harmless in production, since each module is `require()`d exactly once for the server's lifetime) but worth knowing if a test ever needs two independent instances of the same router with different `scheduler` mocks in one process: Node's `require()` cache means a second call to the factory reuses the same router, and only the first-registered handler for a given path actually runs. Use `jest.resetModules()` before each `require(...)` to force a fresh instance (see `server/tests/parts-reactivate-sweep.test.js`, `server/tests/gcodes-upload-sweep.test.js`).
 
 ## Dependencies

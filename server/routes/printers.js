@@ -57,6 +57,8 @@ module.exports = (db, scheduler = null) => {
   // GET /api/printers — list active printers only
   // Includes last_parts_per_plate from the most recent job (finished/printing/failed/cancelled),
   // used by the Fleet UI to pre-fill the confirmed-qty input on held printers.
+  // Includes last_job_force_cancelled: 1 when that same most recent job was force-cancelled
+  // from the Jobs page. Set Ready never credits it, so the Fleet UI hides the count input.
   // Includes has_active_job — true when an uploading/printing job exists, used to
   // distinguish a held OFFLINE printer whose job is still running from one with no job.
   router.get('/', (req, res) => {
@@ -66,6 +68,10 @@ module.exports = (db, scheduler = null) => {
           WHERE j.printer_id = p.id AND j.status IN ('finished', 'printing', 'failed', 'cancelled')
           ORDER BY COALESCE(j.finished_at, j.started_at) DESC LIMIT 1
         ) AS last_parts_per_plate,
+        (SELECT j.force_cancelled FROM jobs j
+          WHERE j.printer_id = p.id AND j.status IN ('finished', 'printing', 'failed', 'cancelled')
+          ORDER BY COALESCE(j.finished_at, j.started_at) DESC LIMIT 1
+        ) AS last_job_force_cancelled,
         EXISTS(
           SELECT 1 FROM jobs j WHERE j.printer_id = p.id AND j.status IN ('uploading', 'printing')
         ) AS has_active_job,
@@ -430,10 +436,18 @@ module.exports = (db, scheduler = null) => {
       SELECT * FROM jobs WHERE printer_id = ? AND status IN ('printing', 'uploading')
       ORDER BY started_at DESC LIMIT 1
     `).get(printer.id);
+    // A cancelled job only counts if no newer job exists on this printer. Cancelled rows
+    // can outlive their print (a force-cancelled job stays cancelled after Set Ready, and
+    // batch Set Ready releases a stopped one without resolving it). Without this, a later
+    // Bad Print marked that stale row failed and left the bad plate's credit in place.
     if (!job) {
       job = db.prepare(`
-        SELECT * FROM jobs WHERE printer_id = ? AND status = 'cancelled'
-        ORDER BY finished_at DESC LIMIT 1
+        SELECT * FROM jobs j WHERE j.printer_id = ? AND j.status = 'cancelled'
+          AND NOT EXISTS (
+            SELECT 1 FROM jobs j2
+            WHERE j2.printer_id = j.printer_id AND j2.id != j.id AND j2.created_at > j.created_at
+          )
+        ORDER BY j.finished_at DESC LIMIT 1
       `).get(printer.id);
     }
     if (!job) {

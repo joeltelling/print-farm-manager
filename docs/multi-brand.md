@@ -139,7 +139,8 @@ Uses the `sdcp` npm package (blakejrobinson) which wraps the SDCP WebSocket prot
 ## Elegoo SDCP Notes
 
 - Persistent WebSocket connection per printer (port 3030), managed inside the driver
-- Reconnect on drop — the driver holds connections in a module-level Map keyed by printer ID
+- Reconnect on drop: the driver holds connections in a module-level Map keyed by printer ID. sdcp's own auto-reconnect (5 s) is switched on only after the first connection succeeds; a first attempt is capped at 8 s and a status request at 8 s, so an unreachable printer reports OFFLINE instead of hanging. Dropping a connection turns auto-reconnect off before disconnecting, so a dropped client cannot come back on its own
+- `patches/sdcp+0.5.4.patch` (applied by patch-package on `npm install`) also closes sdcp's UDP discovery socket on every outcome and gives that discovery a 5 s timeout; unpatched, each failed first connection leaked one socket
 - Message format: `{ Id: "<uuid>", Data: { Cmd: <int>, RequestID: "<uuid>", MainboardID: "<str>" }, Topic: "..." }`
 - No authentication — LAN access only; `api_key` stored as `''` in DB
 
