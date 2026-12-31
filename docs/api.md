@@ -47,7 +47,9 @@ Returns all active printers (`is_active = 1`) ordered by name.
 
 `job_name`, `job_progress`, and `job_time_remaining` are non-null only while `status = "PRINTING"`, and are cleared to `null` when the printer leaves that state.
 
-`last_parts_per_plate` is the `parts_per_plate` from the most recent finished (or currently printing) job — used by the Fleet UI to pre-fill the confirmed-qty input.
+`last_parts_per_plate` is the `parts_per_plate` from the most recent finished (or currently printing) job, the Fleet UI's fallback for the confirmed-qty input.
+
+`confirm_job_id`, `confirm_parts_per_plate`, and `confirm_credited` are set only on held printers whose next "N good" confirmation corrects an already-finished job (`null` otherwise, including while an uploading or printing job is pending). They name that job, its plate size, and what it currently contributes to its part (its net in `part_qty_ledger`: the full plate unless an operator already corrected it). The Fleet UI pre-fills the count with `confirm_credited` and sends `confirm_job_id` back as `job_id` on `set-ready` and `complete-and-decommission`. The job is chosen by `finishedConfirmTarget()` in `server/confirmCount.js`, the same rule those endpoints use.
 
 `has_active_job` is `1` if the printer currently has a job in `uploading` or `printing` status, `0` otherwise — used by the Fleet UI to show the OFFLINE-with-job confirmation buttons.
 
@@ -102,6 +104,10 @@ Returns `201` with the created printer object. Returns `409` if `name` already e
 
 Partial update — only fields provided are changed (uses `COALESCE`). All fields from POST are accepted, plus `is_held` (`0` or `1`).
 
+Changing `ip`, `api_key`, `serial_number`, or `type` drops the driver's cached connection for this printer, so the new settings take effect on the next poll (about 15 seconds) with no server restart.
+
+Changing `loaded_material`, `loaded_color`, `group_name`, or `model` triggers a scheduler sweep of idle printers, so an already-idle printer that now matches a waiting part is dispatched immediately (idle printers otherwise only ask for work when they transition into IDLE). `loaded_material` and `loaded_color` are trimmed; an empty or whitespace-only value clears the field.
+
 Returns `404` if not found, `409` on name conflict.
 
 ### `DELETE /api/printers/:id`
@@ -109,6 +115,8 @@ Returns `404` if not found, `409` on name conflict.
 ```json
 { "success": true }
 ```
+
+Also drops the driver's cached connection for this printer. Decommissioning (all three variants: `decommission`, `complete-and-decommission`, `mark-job-failure`) does the same, so an inactive row can never hold a live client that competes with a replacement entry for the same physical printer.
 
 Returns `404` if not found.
 
@@ -118,10 +126,17 @@ Releases the printer's hold (`is_held = 0`) and immediately dispatches the next 
 
 Accepts an optional body:
 ```json
-{ "confirmed_qty": 24 }
+{ "confirmed_qty": 24, "job_id": 1381 }
 ```
 
-If `confirmed_qty` is provided and differs from the `parts_per_plate` of the printer's most recent finished job, the delta is applied to the part's `completed_qty` (e.g. operator confirms 24 of 25 good → `completed_qty` decremented by 1). If the auto-credit had closed the part, it is reopened. Omitting the body leaves `completed_qty` unchanged.
+When the printer's last print is a finished job that was already credited, `confirmed_qty` corrects it:
+
+- **With `job_id`** (what the Fleet UI sends, from `confirm_job_id`): `confirmed_qty` is the plate's **total** good count. The part is adjusted by `confirmed_qty` minus what the job currently contributes, so 24 of 25 subtracts 1 and confirming 24 again changes nothing. If `job_id` is not the job this confirmation would correct (a new print finished, a print started, or the job was stopped on the printer since the page loaded), the request is refused with `409` and nothing changes.
+- **Without `job_id`** (older clients, scripts): `confirmed_qty` is compared to the job's `parts_per_plate`, as before. Sending the same correction twice applies it twice.
+
+If the correction closes or reopens the part, its status follows. Omitting `confirmed_qty` leaves `completed_qty` unchanged.
+
+**Errors:** `404` printer not found; `409` `{ "error": "This printer's last print changed since the page loaded. Refresh and confirm the count again." }` when `job_id` no longer matches.
 
 **OFFLINE-with-job exception:** if the printer's current status is `OFFLINE` and it has a `printing` job (no finished job), qty is not credited and the job is not marked finished. The printer is simply unheld and the job continues to its natural finish. This is the "Job OK" path from the Fleet UI — the operator is confirming the job is still running, not that it completed.
 
@@ -135,7 +150,7 @@ Removes the printer from active duty (`is_active = 0`). It will no longer be pol
 
 Operator confirms the last print was successful, then takes the machine offline for maintenance instead of releasing it to the job queue.
 
-- **Normal case** (job already in `finished` status): `_handleFinished` already credited `completed_qty`; nothing is re-credited. The printer is simply decommissioned.
+- **Normal case** (job already in `finished` status): `_handleFinished` already credited `completed_qty`; nothing is re-credited. `confirmed_qty` corrects it exactly as in `set-ready`: with `job_id` it is the plate's total good count against the job's current contribution (and a stale `job_id` is a `409` with nothing changed, the printer staying active); without `job_id` it is compared to `parts_per_plate` against the latest finished job, as before. The printer is then decommissioned.
 - **Missed-finish case** (job still in `printing` status): credits `completed_qty` by `parts_per_plate`, marks the job `finished`, and closes the Part / Project if targets are met — same logic as `set-ready`, but ending in decommission rather than dispatch.
 
 Returns the updated printer object.
@@ -156,7 +171,7 @@ Marks the printer's most relevant active or recently-completed job as `failed`, 
 2. **Finished fallback:** if no active job exists, finds the most recent `finished` job — but only if no subsequent job was created for this printer after it finished. This scope guard prevents the endpoint from reaching back and decrementing `completed_qty` on an old job from a previous cycle when the printer is held for an unrelated reason.
 
 **Per-status behaviour:**
-- `finished` — `completed_qty` decremented by `parts_per_plate`. Part reopened if it was closed by this job; Project reopened if it was completed.
+- `finished`: `completed_qty` decremented by what the job currently contributes, its net in `part_qty_ledger`. That is `parts_per_plate` unless an operator already corrected the plate's count (a plate confirmed as 3 of 4 good deducts 3); nothing is deducted if it already contributes 0. Part reopened if it was closed by this job; Project reopened if it was completed.
 - `printing` — no qty change (was never credited).
 - `uploading` — no qty change (print never started).
 
@@ -259,6 +274,34 @@ The `model` column is optional but strongly recommended. Valid values (case-inse
 
 ---
 
+## Groups
+
+Persisted registry of printer group names (see `printer_groups` in [database.md](database.md)). Independent of `printers.group_name`: a group stays registered even when no printer currently carries it, which is what lets a G-code's or project's `allowed_groups` restriction stay meaningful (and editable) after every printer in that group is reassigned elsewhere.
+
+### `GET /api/groups`
+
+Returns all registered groups, ordered by name.
+
+```json
+[{ "name": "Rack A", "created_at": 1783800000000 }]
+```
+
+### `POST /api/groups`
+
+**Body:** `{ "name": "Rack A" }`. Required, trimmed. Returns `201` with the created row, or `409` if the name already exists.
+
+Groups are also registered automatically: creating or updating a printer with a non-empty `group_name` not already in the registry adds it silently (see `POST /api/printers`, `PUT /api/printers/:id`, `POST /api/printers/import`).
+
+### `DELETE /api/groups/:name`
+
+Returns `404` if the group doesn't exist. Returns `409` if it's still referenced anywhere (an active printer's `group_name`, a G-code's `allowed_groups`, or a project's `allowed_groups`), with a message naming which:
+
+```json
+{ "error": "Cannot delete: group \"Rack A\" is used by 2 active printer(s), 1 G-code restriction(s)" }
+```
+
+---
+
 ## Projects
 
 ### `GET /api/projects`
@@ -281,6 +324,22 @@ Partial update. Accepts: `name`, `description`, `status` (`draft` | `active` | `
 
 When setting `status` to `active`, the UI also calls `POST /api/scheduler/dispatch` to trigger an immediate sweep of idle printers.
 
+### `PUT /api/projects/:id/filament`
+
+Sets project-wide default `required_material` / `required_color`, applied to every G-code in the project that doesn't set its own override.
+
+**Body:** `{ "required_material": "PETG", "required_color": "Red" }`. Either field, empty string, or omitted resolves to `NULL` (no default).
+
+Triggers a scheduler sweep of idle printers, since a new default can make an already-idle printer a match. Returns the updated project, or `404` if not found.
+
+### `PUT /api/projects/:id/groups`
+
+Sets a project-wide default `allowed_groups`, applied to every G-code in the project that doesn't set its own `allowed_groups` override. Mirrors `PUT /api/gcodes/:id`'s `allowed_groups` field, and follows the same gcode-overrides-project precedence as `/filament` above; see the "Targeting cascade" note in [database.md](database.md).
+
+**Body:** `{ "allowed_groups": ["Rack A", "Rack B"] }`. An empty array (or omitted) clears the project default back to unrestricted.
+
+Triggers a scheduler sweep of idle printers, same reason as `/filament`. Returns the updated project, or `404` if not found.
+
 ### `DELETE /api/projects/:id`
 
 ---
@@ -293,34 +352,165 @@ Optional query param `?project_id=N` to filter by project. Results ordered by `s
 
 Each part includes `active_qty` — the sum of `parts_per_plate` across all `uploading` or `printing` jobs for that part. Used by the progress bars in the Projects and Dashboard pages to show in-flight work.
 
+### `GET /api/parts/queue`
+
+Data for the Print Queue page (Fleet > Print Queue). Every `open` part of every `active` project, in the order the scheduler considers them (project `priority`, project age, part `sort_order`, part age: the same `ORDER BY` as `server/candidate-query.js`), each with the printers that match it or, when none do, the reasons why. Read-only. No parameters, so no `400`/`404` cases.
+
+```json
+{
+  "version": "3f9c1a0b7d2e4c55",
+  "parts": [
+    {
+      "position": 1,
+      "part_id": 7, "part_name": "Hinge",
+      "project_id": 2, "project_name": "Rush order", "project_priority": 0,
+      "target_qty": 20, "completed_qty": 6, "active_qty": 2, "remaining_qty": 14,
+      "dispatchable": true,
+      "blockers": [],
+      "matches": [
+        {
+          "id": 3, "name": "MK4S_03", "model": "mk4s", "status": "IDLE", "is_held": 0,
+          "group_name": "Rack A", "loaded_material": "PETG", "loaded_color": "Black",
+          "state": "ready",
+          "next_up": { "part_id": 7, "part_name": "Hinge", "project_name": "Rush order", "is_this_part": true },
+          "gcode_id": 12, "filename": "hinge_mk4s.bgcode"
+        }
+      ],
+      "no_match_reasons": []
+    },
+    {
+      "position": 2,
+      "part_id": 9, "part_name": "Lid",
+      "project_id": 2, "project_name": "Rush order", "project_priority": 0,
+      "target_qty": 5, "completed_qty": 0, "active_qty": 0, "remaining_qty": 5,
+      "dispatchable": false,
+      "blockers": [],
+      "matches": [],
+      "no_match_reasons": ["lid_xl.bgcode: no printer has ASA / Black loaded (set it on the printer's detail page)"]
+    }
+  ]
+}
+```
+
+- `version`: the schedule freshness fingerprint, identical to `GET /api/schedule/version`. The page polls that endpoint and refetches the queue when it moves. It does not hash display names, so a rename alone does not change it.
+- `matches[]`: printers whose model, group, and loaded filament match one of the part's G-codes, with `state` `ready`, `busy`, or `held`. These are the same printer objects as `gcodes[].printers[]` on `GET /api/parts/:id/dispatch-status` (plus the G-code's `gcode_id` and `filename`); `wrong_group` and `wrong_filament` printers are left out. A printer holding an `uploading` or `printing` job row is `busy` even while its last polled status still reads IDLE or FINISHED, because the scheduler will not dispatch to it.
+- `no_match_reasons[]`: populated only when `matches` is empty. Either the no-G-code reason, or one line per G-code saying whether no active printer of that model exists, none is in the allowed groups, or none has the required filament loaded.
+- `blockers[]`: part-level reasons the part cannot dispatch even with matching printers, currently only "jobs already printing cover the remaining quantity".
+- `dispatchable`: same meaning as on `dispatch-status`.
+
 ### `GET /api/parts/:id`
 
 Also includes `active_qty` (same calculation as the list endpoint).
 
 ### `GET /api/parts/:id/dispatch-status`
 
-Diagnostic for the "Why isn't this printing?" button on the Projects page. Mirrors the scheduler's eligibility rules and returns why the part is or isn't dispatching right now.
+Diagnostic for the "Why isn't this printing?" button on the Projects page. Mirrors the scheduler's eligibility rules and returns why the part is or isn't dispatching right now, plus every candidate printer and where it stands.
 
 ```json
 {
-  "dispatchable": false,
-  "reasons": ["gridfinity_2x4_x1c.3mf: all 1 matching printer(s) are busy"],
-  "notes": []
+  "dispatchable": true,
+  "reasons": [],
+  "notes": ["Every ready matching printer has higher-priority work queued first; this part prints after that work"],
+  "gcodes": [
+    {
+      "gcode_id": 12,
+      "filename": "bracket_mk4s.bgcode",
+      "printer_model": "mk4s",
+      "required_material": "PETG",
+      "required_color": null,
+      "allowed_groups": null,
+      "printers": [
+        {
+          "id": 3, "name": "MK4S_03", "model": "mk4s", "status": "IDLE", "is_held": 0,
+          "group_name": "Rack A", "loaded_material": "PETG", "loaded_color": "Black",
+          "state": "ready",
+          "next_up": { "part_id": 7, "part_name": "Hinge", "project_name": "Rush order", "is_this_part": false }
+        },
+        {
+          "id": 4, "name": "MK4S_04", "model": "mk4s", "status": "IDLE", "is_held": 0,
+          "group_name": "Rack A", "loaded_material": "PLA", "loaded_color": "Black",
+          "state": "wrong_filament", "next_up": null
+        }
+      ],
+      "mismatch": null
+    }
+  ]
 }
 ```
 
-- `reasons` — populated when `dispatchable` is `false`: global blockers (project not active, part complete, no G-code, remaining qty already covered by in-progress jobs) followed by per-G-code availability problems (no printers of that model, group/material/color mismatch, all matching printers busy or held).
-- `notes` — populated when `dispatchable` is `true`: advisory per-G-code items (e.g. one G-code can dispatch but another has no ready printers).
+- `reasons`: populated when `dispatchable` is `false`: global blockers (project not active, part complete, no G-code, remaining qty already covered by in-progress jobs) followed by per-G-code availability problems (no printers of that model, group/material/color mismatch, all matching printers busy or held).
+- `notes`: populated when `dispatchable` is `true`: advisory per-G-code items (e.g. one G-code can dispatch but another has no ready printers), and a note when every ready matching printer would print a higher-priority part first.
+- `gcodes[]`: one entry per G-code, with the effective targeting after the gcode-overrides-project cascade (`allowed_groups` is a parsed array or `null`).
+- `gcodes[].printers[]`: every active printer of that model, ordered by name, including its `model`. `state` is checked in this order: `wrong_group`, `wrong_filament`, `held` (awaiting operator sign-off), `busy` (not IDLE, FINISHED, or STOPPED, or holding an `uploading`/`printing` job row), `ready`.
+- `gcodes[].mismatch`: when no printer matches this G-code's targeting at all, the same sentence that appears in `reasons`/`notes` for it; `null` otherwise. `GET /api/parts/queue` uses it as the no-match reason.
+- `gcodes[].printers[].next_up`: for `ready` printers only, the part the scheduler would dispatch to that printer right now, computed with the scheduler's own candidate query (`server/candidate-query.js`) and ceiling skip; `null` otherwise. Read-only: no job row is written.
+
+Returns `404` if the part does not exist.
+
+### `GET /api/parts/:id/audit`
+
+The part's quantity audit trail: every change to `completed_qty`, which printer and job it came from, and the failures that took parts away. Read-only; backs the part audit page. Data comes from `part_qty_ledger` (see [database.md](database.md#part_qty_ledger)).
+
+```json
+{
+  "part": { "id": 3, "project_id": 2, "name": "2x4 Gridfinity Bin", "target_qty": 200, "completed_qty": 134, "status": "open", "created_at": 1789083501777, "updated_at": 1790289501777 },
+  "project": { "id": 2, "name": "Gridfinity Organizer Set", "status": "active" },
+  "entries": [
+    {
+      "id": 41, "created_at": 1790203101777, "source": "print_finished", "delta": 6, "balance_after": 32,
+      "note": null, "job_id": 88, "printer_id": 1, "printer_name": "MK4S_01", "printer_exists": true,
+      "printer_current_name": "MK4S_01", "gcode_id": 7, "gcode_filename": "gridfinity_2x4_mk4s.bgcode",
+      "parts_per_plate": 6, "job_status": "finished", "job_started_at": 1790195901777, "job_finished_at": 1790203101777
+    },
+    {
+      "id": 42, "created_at": 1790203401777, "source": "operator_adjust", "delta": -1, "balance_after": 31,
+      "note": "Operator confirmed 5 of 6 good (Set Ready)", "job_id": 88, "printer_id": 1, "printer_name": "MK4S_01",
+      "printer_exists": true, "printer_current_name": "MK4S_01", "gcode_id": 7, "gcode_filename": "gridfinity_2x4_mk4s.bgcode",
+      "parts_per_plate": 6, "job_status": "finished", "job_started_at": 1790195901777, "job_finished_at": 1790203101777
+    }
+  ],
+  "uncredited_failures": [
+    {
+      "job_id": 90, "status": "failed", "parts_per_plate": 6, "started_at": 1790210000000, "finished_at": null,
+      "created_at": 1790210000000, "printer_id": 2, "printer_name": "MK4S_02", "printer_exists": true,
+      "gcode_id": 7, "gcode_filename": "gridfinity_2x4_mk4s.bgcode"
+    }
+  ],
+  "printers": [
+    { "printer_id": 1, "printer_name": "MK4S_01", "printer_exists": true, "plates": 5, "added": 30, "removed": 1, "net": 29, "failed_plates": 0 },
+    { "printer_id": 2, "printer_name": "MK4S_02", "printer_exists": true, "plates": 0, "added": 0, "removed": 0, "net": 0, "failed_plates": 1 },
+    { "printer_id": null, "printer_name": null, "printer_exists": false, "plates": 0, "added": 105, "removed": 0, "net": 105, "failed_plates": 0 }
+  ],
+  "reconciliation": { "ledger_sum": 134, "completed_qty": 134, "matches": true }
+}
+```
+
+- `entries`: ledger rows, oldest first. `source` is one of `print_finished`, `operator_confirm`, `operator_adjust`, `marked_failed`, `manual_edit`, `rebuilt_job`, `baseline`, `recovered_job` (meanings in [database.md](database.md#part_qty_ledger)). `delta` is the change actually applied; `balance_after` is `completed_qty` right after it. `printer_name` is the name when the row was written; `printer_current_name` is the printer's name now, or `null` (with `printer_exists: false`) if the printer was deleted. `gcode_filename` and the `job_*` fields are `null` when the G-code or job no longer exists, and for manual edits and baseline rows.
+- `uncredited_failures`: jobs for this part that started printing and ended `failed` or `cancelled` without ever changing the count. They had no effect on `completed_qty` and are listed for context. Excludes queued jobs cancelled before they started, and jobs that have ledger rows (a credited plate later marked failed appears in `entries` as a `marked_failed` deduction instead). Jobs from before the ledger existed that were credited then marked failed also appear here, because the old schema cannot tell them apart; their net effect is zero either way.
+- `printers`: one row per printer that appears in `entries` or `uncredited_failures`, largest `net` first. `plates` counts credited plates (`print_finished`, `operator_confirm`, `rebuilt_job`); `added`/`removed` sum positive/negative deltas; `failed_plates` counts `marked_failed` deductions plus uncredited failures. Manual edits and baseline rows are grouped last under `printer_id: null`.
+- `reconciliation.matches` is `false` when the ledger does not add up to `completed_qty`, which means some write bypassed the ledger.
+
+**Errors:** `404` `{ "error": "Part not found" }`.
 
 ### `POST /api/parts`
 
-Required: `project_id`, `name`, `target_qty`.
+Required: `project_id`, `name`, `target_qty`. Optional: `print_time`.
+
+`print_time` is the operator's estimate of how long one plate of this part takes, stored as `parts.print_time_seconds`. It exists so the Schedule page can size this part's blocks before any sliced G-code has been uploaded. Accepts `"2h15m"`, `"90m"`, `"1:30:00"`, or a bare integer (seconds); returns `400` if non-empty and unparseable, or if it resolves to zero or less. Omitted or `""` stores `null`, which the schedule draws as a two-hour block marked "time unknown". A G-code's own `est_print_secs` always takes precedence over this value.
+
+A new part always starts `open` with `completed_qty: 0`. If the parent project's status is `completed`, it's reactivated to `active` immediately (same as `POST /api/projects/:id/reactivate`) without a separate manual reactivate step. A scheduler sweep also runs at this point, but it can't dispatch the new part itself yet: the scheduler's candidate query requires a matching G-code, and a brand-new part has none. The part becomes an actual dispatch candidate once G-code is uploaded for it (see `POST /api/gcodes/upload`, which triggers its own sweep).
 
 ### `PUT /api/parts/:id`
 
-Partial update. Accepts: `name`, `target_qty`, `completed_qty`, `status`.
+Partial update. Accepts: `name`, `target_qty`, `completed_qty`, `status`, `print_time`.
+
+**`print_time`:** same formats and validation as `POST /api/parts`. Present in the body wins, and `""` clears the estimate back to `null`; omitting the key leaves the stored value untouched. A `400` changes nothing at all, including the other fields in the same request.
 
 **`completed_qty` auto-status:** when `completed_qty` is included in the request body, `status` is recalculated server-side — `closed` if `completed_qty >= target_qty`, `open` otherwise. An explicit `status` field in the body is ignored when `completed_qty` is also present.
+
+**Audit trail:** a `completed_qty` that differs from the stored value writes one `manual_edit` row to `part_qty_ledger` (visible in `GET /api/parts/:id/audit`). Sending the unchanged value, as the Projects page does on every quantity save, writes nothing.
+
+**Reactivation:** if this update flips the part from `closed` back to `open` (e.g. raising `target_qty` above `completed_qty`) and the parent project's status is `completed`, the project is reactivated to `active` and the scheduler sweeps for idle printers immediately, same behavior as `POST /api/parts` and `POST /api/projects/:id/reactivate`.
 
 ### `PUT /api/parts/reorder`
 
@@ -360,7 +550,7 @@ Returns `404` if not found.
 
 Optional query param `?part_id=N` to filter by part.
 
-Returns all G-code records. Each record includes `part_id`, `printer_model`, `filename`, `filepath`, `parts_per_plate`, `est_print_secs`, `material_grams`, `ams_slot`, `created_at`.
+Returns all G-code records. Each record includes `part_id`, `printer_model`, `filename`, `filepath`, `parts_per_plate`, `est_print_secs`, `material_grams`, `ams_slot`, `allowed_groups`, `required_material`, `required_color`, `created_at`.
 
 `filepath` stores only the filename (not an absolute path) — the server resolves the full path at runtime using its own `server/gcode/` directory. This makes the DB portable across machines.
 
@@ -394,26 +584,44 @@ Upload a G-code file and create a DB record. `Content-Type: multipart/form-data`
 - `part_id` (required)
 - `parts_per_plate` (required)
 - `printer_model` (required) — must be a registered model ID
-- `est_print_secs` (optional) — per-plate print time in seconds
-- `material_grams` (optional) — per-plate material weight in grams
+- `est_print_secs` (optional): per-plate print time in seconds; used only as a fallback, see "Estimates read from the file" below
+- `material_grams` (optional): per-plate material weight in grams; same fallback rule
 - `ams_slot` (optional) — Bambu only
+- `allowed_groups` (optional): JSON array string e.g. `'["Rack A","Rack B"]'`; restricts dispatch to printers in one of these groups. Omitted or empty means unrestricted at the G-code level (falls back to the project's `allowed_groups`, if any; see `PUT /api/projects/:id/groups`)
+- `required_material` / `required_color` (optional): overrides the project's defaults for this G-code specifically
 
 Returns `201` with created G-code record. Returns `409` if a G-code for this `(part_id, printer_model)` combination already exists.
+
+**Estimates read from the file:** the upload is parsed for the slicer's own print time and material weight, which override the `est_print_secs` / `material_grams` form fields. The client derives those fields from the filename, and a filename convention is a weaker source than the slicer's own numbers. Sources, in order:
+
+- `.3mf`: `Metadata/slice_info.config`, written by Bambu Studio and Orca Slicer. `prediction` (whole seconds) and `weight` (grams) are read from the plate with `index` 1, the plate the Bambu driver prints.
+- `.gcode`: the footer/header comments both slicer families write: `; estimated printing time (normal mode) = 1h 13m 3s` (PrusaSlicer), `; total estimated time: 1h 13m 3s` (Orca/Bambu), and `; total filament used [g] = 45.67`.
+- `.bgcode`: not parsed. Prusa's binary container is left alone rather than guessed at, so the posted filename-derived values stand.
+
+Each field falls back independently: a file with a time but no weight keeps the posted weight. When nothing supplies a value the column stays `null`, and the Schedule page draws that part's blocks at its two-hour default. Field names and units are taken from slicer source, cited in `server/slicer-metadata.js`.
+
+**Sliced-.3mf validation:** a `.3mf` upload is inspected (ZIP central directory, no extraction) and rejected with `400` unless it contains `Metadata/plate_1.gcode`, the exact entry the Bambu driver prints. This catches two silent-failure cases at upload time: a project file saved without slicing (no G-code inside at all), and an export whose sliced plate is not plate 1. The error message tells the operator how to re-export ("Slice Plate, then File > Export > Export plate sliced file"). Non-`.3mf` uploads are not inspected.
+
+A part only becomes a real dispatch candidate once it has at least one matching G-code (the scheduler's candidate query joins on `gcodes`). A successful upload triggers a scheduler sweep immediately, so an idle printer can pick up the part right away instead of waiting for a manual dispatch or the next printer status transition.
 
 The uploaded filename is reduced to its basename before it is stored, so any path components in the client-supplied name are discarded. Maximum upload size is 500 MB, one file per request.
 
 ### `PUT /api/gcodes/:id`
 
-Update `est_print_secs` and/or `material_grams` for a G-code. Omitting a field leaves it unchanged; sending `null` or `""` clears it.
+Update `est_print_secs`, `material_grams`, `allowed_groups`, `required_material`, and/or `required_color` for a G-code. Omitting a field leaves it unchanged; sending `null` (or, for the time/material fields, `""`) clears it back to "inherit from project / unrestricted".
 
 **Body:**
 ```json
-{ "print_time": "2h15m", "material_grams": "45g" }
+{ "print_time": "2h15m", "material_grams": "45g", "allowed_groups": "[\"Rack A\"]", "required_material": "PETG", "required_color": "Red" }
 ```
 
-`print_time` accepts the same human-readable formats as `PUT /api/parts/:id` did for `print_time`: `"2h15m"`, `"90m"`, `"1:30:00"`, bare integer (seconds). Returns `400` if non-empty and unparseable.
+`print_time` accepts the same human-readable formats as `PUT /api/parts/:id`: `"2h15m"`, `"90m"`, `"1:30:00"`, bare integer (seconds). Returns `400` if non-empty and unparseable. Both routes share one parser (`server/estimate-input.js`), so the same string means the same number on a part and on its G-code.
 
 `material_grams` accepts `"45g"`, `"45.5g"`, `"1.2kg"`, bare number. Returns `400` if non-empty and unparseable.
+
+`allowed_groups` is a JSON-encoded array string, matching the shape `POST /api/gcodes/upload` accepts (see above). This G-code's `allowed_groups`, `required_material`, and `required_color` always take precedence over the project's defaults when set; see `PUT /api/projects/:id/groups` and `PUT /api/projects/:id/filament`.
+
+When `allowed_groups`, `required_material`, or `required_color` actually changes, the scheduler sweeps idle printers. An estimate-only edit does not sweep.
 
 Returns the updated G-code record.
 
@@ -433,17 +641,119 @@ Historical jobs (`finished`, `failed`, `cancelled`) are retained with their `gco
 
 Returns jobs with part/project/printer names joined. Supports query params: `?printer_id=N`, `?part_id=N`, `?project_id=N`, `?status=printing`.
 
-Each job includes: `part_name`, `project_id`, `project_name`, `printer_name`, `printer_model`.
+Each job includes: `part_name`, `project_id`, `project_name`, `printer_name`, `printer_model`, `printer_is_held`, `printer_status`.
 
 Job statuses: `uploading` | `printing` | `queued` | `finished` | `failed` | `cancelled`.
 
+`printer_is_held` and `printer_status` are the current state of the job's printer, not a property of the job row itself. A job can sit at `status: "printing"` after its printer has already been held for operator sign-off (for example a printer that goes `PRINTING` -> `IDLE` directly, with no observable `FINISHED`/`STOPPED` in between polls): the job stays `printing` until Set Ready or Bad Print resolves it. Clients should treat `status === 'printing' && printer_is_held === 1 && printer_status !== 'PRINTING'` as "awaiting operator confirmation," not as an active print.
+
 ### `GET /api/jobs/:id`
 
-Single job with same joins. `404` if not found.
+Single job with same joins, including `printer_is_held` and `printer_status`. `404` if not found.
 
 ### `DELETE /api/jobs/:id`
 
 Cancels a job. Returns `409` if status is not `queued` (only queued jobs can be cancelled).
+
+With `?force=true` (or `?force=1`), also cancels an `uploading` or `printing` job. This is the escape hatch for a stuck row, e.g. a printer that silently ignored the print-start command, leaving its job `printing` forever and blocking part deletion. Force-cancel updates only the job row (status `cancelled`, `finished_at` stamped): it never credits `completed_qty`, never clears a printer hold, and never contacts the printer. `finished` and `failed` jobs return `409` even with force.
+
+```json
+{ "success": true }
+```
+
+---
+
+## Schedule
+
+Forward-looking projection of what each printer is expected to run next. Read-only: these
+endpoints create no job rows, dispatch nothing, and never touch `completed_qty`. Design notes
+and the operator model live in [docs/schedule.md](schedule.md).
+
+### `GET /api/schedule`
+
+Optional query param `?horizon_hours=N` (default `24`, range `1` to `168`). Returns `400` if
+`N` is non-numeric or out of range.
+
+```json
+{
+  "version": "ebbf25c3e5fc5315",
+  "computed_at": 1769871783000,
+  "now": 1769871783000,
+  "horizon_hours": 24,
+  "horizon_end": 1769958183000,
+  "truncated": false,
+  "assumptions": {
+    "default_print_secs": 7200,
+    "changeover_secs": 900,
+    "staffed_start_hour": 6,
+    "staffed_end_hour": 22,
+    "tie_window_secs": 60
+  },
+  "printers": [
+    {
+      "id": 4,
+      "name": "MK4S_04",
+      "model": "mk4s",
+      "group_name": "Rack A",
+      "status": "FINISHED",
+      "is_held": 1,
+      "available_at": 1769872683000,
+      "blocked_reason": "Awaiting operator sign-off"
+    }
+  ],
+  "projects": [
+    { "id": 2, "name": "Benchy Fleet", "priority": 0, "color_index": 0 }
+  ],
+  "blocks": [
+    {
+      "id": "job-31",
+      "kind": "active",
+      "printer_id": 4,
+      "job_id": 31,
+      "job_status": "printing",
+      "part_id": 7,
+      "part_name": "Standard Benchy",
+      "project_id": 2,
+      "project_name": "Benchy Fleet",
+      "gcode_id": 12,
+      "filename": "benchy_mk4s.bgcode",
+      "parts_per_plate": 4,
+      "start": 1769864400000,
+      "end": 1769871783000,
+      "est_secs": 7383,
+      "time_source": "gcode",
+      "time_unknown": false
+    }
+  ],
+  "unscheduled": [
+    {
+      "part_id": 9,
+      "part_name": "Mini Benchy (60%)",
+      "project_name": "Benchy Fleet",
+      "remaining_qty": 12,
+      "reason": "beyond_horizon"
+    }
+  ]
+}
+```
+
+- `version`: fingerprint of the projection's inputs, the same value `GET /api/schedule/version` returns. Also seeds the tie-break shuffle, so an unchanged farm returns an identical schedule.
+- `printers[].available_at`: when this printer can start its next print, or `null` when it is not projectable at all (`OFFLINE`, `ERROR`, `PAUSED`, `UNKNOWN` with no active job).
+- `printers[].blocked_reason`: `"Awaiting operator sign-off"` for a held printer, `"Printer is X"` for an unprojectable one, otherwise absent/`null`.
+- `blocks[].kind`: `active` for a job already `uploading`/`printing` (`job_id` set), `projected` for predicted work (`job_id` null). A projected block is not a queued job and has no row in the `jobs` table.
+- `blocks[].time_source`: `gcode` (from `gcodes.est_print_secs`), `part` (from `parts.print_time_seconds`), or `default`. `time_unknown` is `true` only for `default`, which means the block is drawn at `assumptions.default_print_secs`.
+- `truncated`: `true` when open demand ran past `horizon_end` or a safety cap was hit; the leftovers appear in `unscheduled`.
+- `unscheduled[].reason`: `beyond_horizon` (extend the range to see it) or `no_eligible_printer` (use `GET /api/parts/:id/dispatch-status` for the per-part explanation).
+
+### `GET /api/schedule/version`
+
+Fingerprint of the schedule's inputs, for clients deciding whether their rendered schedule is stale.
+
+```json
+{ "version": "ebbf25c3e5fc5315" }
+```
+
+Deliberately cheap, so it can be polled far more often than the full projection. It changes when anything structural changes (printer status or hold, a job dispatched or resolved, a G-code or part estimate edited, quantities, priorities, reordering, project status, loaded filament). It does **not** change on `printers.job_progress` / `job_time_remaining`, which every poll rewrites for every printing printer: those move the leading edge of an in-progress block, which a normal refresh picks up, and treating them as staleness would leave a client permanently "recalculating".
 
 ---
 
@@ -497,7 +807,7 @@ Body: `{ "value": "..." }`. Allowed keys:
 
 | Key | Validation | Used by |
 |---|---|---|
-| `dispatch_batch_size` | integer 1–100 | Scheduler batch size |
+| `dispatch_batch_size` | integer 1-100 | How many printers the scheduler keeps uploading or printing at once (a concurrency target, not a fixed group size; it draws deeper into the ready queue to fill the target if some printers have no dispatchable candidate) |
 | `farm_name` | ≤ 40 chars | Sidebar branding (falls back to "Print Farm") |
 
 Returns `400` for unknown keys or failed validation.
@@ -550,7 +860,7 @@ Single endpoint that returns all data required by the TV dashboard in one call. 
 
 `printers` is the same shape as `GET /api/printers` (includes `last_parts_per_plate`) plus `last_event_at` — the timestamp of the most recent `printer_events` row for that printer.
 
-`active_projects` includes only `status = 'active'` projects, each with a nested `parts` array ordered by `sort_order`, plus three computed stats fields:
+`active_projects` includes only `status = 'active'` projects, ordered by `priority ASC, created_at ASC` (same order as `GET /api/projects` and the scheduler's dispatch query, so the dashboard's project order matches what actually dispatches next), each with a nested `parts` array ordered by `sort_order`, plus three computed stats fields:
 
 - `elapsed_secs` — total wall-clock print time in seconds: sum of `finished_at − started_at` for all `finished` jobs in the project, plus `now − started_at` for any currently `printing` job.
 - `material_used_grams` — total material consumed in grams: sum of `gcode.material_grams / gcode.parts_per_plate * job.parts_per_plate` across all `finished` jobs that have a linked gcode with `material_grams` set. `null` if no jobs have gcode material data.
@@ -580,7 +890,7 @@ All error responses use this shape:
 
 ### `GET /api/backup`
 
-Downloads a full farm snapshot as `farm-backup-YYYY-MM-DD.json`. Includes `printers`, `projects`, `parts`, `gcodes`, `jobs`, `printer_events`, `printer_models`, `filament_types`, `filament_colors`, `settings`, and gcode file contents (base64 encoded, keyed by on-disk filename). No request body.
+Downloads a full farm snapshot as `farm-backup-YYYY-MM-DD.json`. Includes `printers`, `projects`, `parts`, `gcodes`, `jobs`, `printer_events`, `printer_models`, `printer_groups`, `filament_types`, `filament_colors`, `settings`, `part_qty_ledger` (the part audit trail), and gcode file contents (base64 encoded, keyed by on-disk filename). No request body.
 
 **Response:** `Content-Disposition: attachment` JSON file.
 
@@ -588,9 +898,11 @@ Downloads a full farm snapshot as `farm-backup-YYYY-MM-DD.json`. Includes `print
 
 Replaces all farm data from a previously exported backup file. Clears the DB and rewrites all tables; gcode files are written to `server/gcode/`. Since `filepath` stores only the filename, no path rewriting is needed — the restored DB works correctly on any machine. Each `gcode_files` key must be a bare filename — any key that isn't (e.g. containing `/`, `\`, or equal to `.`/`..`) is rejected with `400` before anything is written to disk, since it would otherwise be able to resolve outside `server/gcode/`.
 
-Each table's restore INSERT covers the columns the *live* schema currently has (derived from `PRAGMA table_info`) that are also present in the backup's data, rather than a hardcoded list — so printer `serial_number`/`loaded_material`/`loaded_color`, project `required_material`/`required_color`, part `print_time_seconds`/`material_grams`, and gcode `ams_slot`/`material_grams`/`allowed_groups`/`required_material`/`required_color` all round-trip correctly, along with any future column a migration adds. A column present in the live schema but missing from every row of a given backup (e.g. an older backup that predates it) is omitted from the INSERT entirely so the column's own schema default applies, instead of failing on `NOT NULL` columns like `parts.sort_order`.
+Each table's restore INSERT covers the columns the *live* schema currently has (derived from `PRAGMA table_info`) that are also present in the backup's data, rather than a hardcoded list: so printer `serial_number`/`loaded_material`/`loaded_color`, project `required_material`/`required_color`/`allowed_groups`, part `print_time_seconds`/`material_grams`, and gcode `ams_slot`/`material_grams`/`allowed_groups`/`required_material`/`required_color` all round-trip correctly, along with any future column a migration adds. A column present in the live schema but missing from every row of a given backup (e.g. an older backup that predates it) is omitted from the INSERT entirely so the column's own schema default applies, instead of failing on `NOT NULL` columns like `parts.sort_order`.
 
-`printer_models`, `filament_types`, `filament_colors`, and `settings` are restored the same way, but each is only cleared and rewritten if that key is present in the uploaded file — restoring a backup taken before these were added to the export leaves the farm's current printer models, filament library, and settings untouched rather than wiping them with nothing to restore.
+`printer_models`, `printer_groups`, `filament_types`, `filament_colors`, and `settings` are restored the same way, but each is only cleared and rewritten if that key is present in the uploaded file: restoring a backup taken before these were added to the export leaves the farm's current printer models, groups, filament library, and settings untouched rather than wiping them with nothing to restore.
+
+`part_qty_ledger` is always cleared on restore, because its rows describe the parts being replaced. Ledger rows in the backup are restored as-is; parts from an older backup without a `part_qty_ledger` key get the same one-time history rebuild as an upgraded install (see [database.md](database.md#part_qty_ledger)).
 
 **Request:** `multipart/form-data` with field `file` — the `.json` backup file. Max 500 MB.
 
@@ -604,8 +916,10 @@ Each table's restore INSERT covers the columns the *live* schema currently has (
   "jobs": 340,
   "printer_events": 210,
   "printer_models": 6,
+  "printer_groups": 4,
   "filament_types": 3,
-  "filament_colors": 9
+  "filament_colors": 9,
+  "part_qty_ledger": 410
 }
 ```
 | `500` | Unhandled server error |

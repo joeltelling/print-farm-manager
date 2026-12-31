@@ -1,8 +1,10 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { createPortal } from 'react-dom';
+import { Link, useLocation } from 'react-router-dom';
 import { useToast } from '../useToast';
 import EmptyState from '../components/EmptyState';
 import { useConfirm } from '../useConfirm';
+import { signalScheduleDirty } from '../scheduleDirty';
 
 // ── Estimate helpers ──────────────────────────────────────────────────────────
 
@@ -23,12 +25,80 @@ function formatMaterialForInput(grams) {
 
 // Model options are loaded from /api/models at runtime — no hardcoded list here.
 
+// Printer match states from GET /api/parts/:id/dispatch-status, in the order the
+// diagnostic checks them. Fallback covers any state a newer server adds.
+const MATCH_STATE = {
+  ready:          { text: '#86efac', label: 'Ready' },
+  busy:           { text: '#93c5fd', label: 'Busy' },
+  held:           { text: '#fcd34d', label: 'Awaiting sign-off' },
+  wrong_filament: { text: '#fca5a5', label: 'Wrong filament' },
+  wrong_group:    { text: '#94a3b8', label: 'Not in allowed group' },
+  unknown:        { text: '#94a3b8', label: 'Unknown' },
+};
+
+// Per-G-code printer list under the dispatch diagnostic: every active printer of the
+// G-code's model, what it has loaded, whether it matches, and (for ready printers) what
+// the scheduler would actually hand it next. Each name links to the printer's detail
+// page, where loaded material and color are set.
+function PrinterMatchList({ gcodes, partId }) {
+  if (!gcodes || gcodes.length === 0) return null;
+  return (
+    <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 10 }}>
+      {gcodes.map(g => {
+        const want = [g.required_material, g.required_color].filter(Boolean).join(' / ') || 'any filament';
+        const groups = g.allowed_groups ? g.allowed_groups.join(', ') : 'any group';
+        return (
+          <div key={g.gcode_id}>
+            <div style={{ color: '#e2e8f0', fontWeight: 600 }}>
+              {g.filename} <span style={{ color: '#64748b', fontWeight: 400 }}>needs {g.printer_model}, {want}, {groups}</span>
+            </div>
+            {g.printers.length === 0 ? (
+              <div style={{ color: '#64748b' }}>No active {g.printer_model} printers.</div>
+            ) : (
+              <div className="match-table" style={{ display: 'grid', gridTemplateColumns: 'minmax(120px, 1fr) minmax(90px, auto) minmax(110px, auto) 2fr', columnGap: 12, rowGap: 2 }}>
+                {g.printers.map(p => {
+                  const st = MATCH_STATE[p.state] || MATCH_STATE.unknown;
+                  const loaded = [p.loaded_material, p.loaded_color].filter(Boolean).join(' / ') || 'nothing set';
+                  let next = '';
+                  if (p.state === 'ready') {
+                    if (!p.next_up) next = '';
+                    else if (p.next_up.part_id === partId) next = 'Next up: this part';
+                    else next = `Next up: ${p.next_up.part_name} (${p.next_up.project_name}), higher priority`;
+                  } else if (p.state === 'busy' || p.state === 'held') {
+                    next = p.status;
+                  }
+                  return (
+                    <div key={p.id} style={{ display: 'contents' }}>
+                      <Link to={`/printers/${p.id}`} style={{ color: '#60a5fa', textDecoration: 'none' }}>{p.name}</Link>
+                      <span style={{ color: st.text }}>{st.label}</span>
+                      <span style={{ color: p.state === 'wrong_filament' ? '#fca5a5' : '#94a3b8' }}>{loaded}</span>
+                      <span style={{ color: '#64748b' }}>{next}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        );
+      })}
+      <style>{`@media (max-width: 600px) { .match-table { grid-template-columns: 1fr 1fr !important; } }`}</style>
+    </div>
+  );
+}
+
 const PROJECT_STATUS = {
   draft:     { bg: '#1f2937', text: '#9ca3af', dot: '#6b7280', label: 'Draft' },
   active:    { bg: '#166534', text: '#4ade80', dot: '#4ade80', label: 'Active' },
   paused:    { bg: '#713f12', text: '#fcd34d', dot: '#fcd34d', label: 'Paused' },
   completed: { bg: '#14532d', text: '#86efac', dot: '#86efac', label: 'Completed' },
 };
+
+// Only Active projects show by default; Draft, Paused, and Completed are each behind
+// their own checkbox so a farm with a long project history doesn't bury the in-flight
+// work. Persisted per browser, same pattern as Printers.jsx's "Show decommissioned".
+const SHOW_DRAFT_KEY     = 'projects.showDraft';
+const SHOW_PAUSED_KEY    = 'projects.showPaused';
+const SHOW_COMPLETED_KEY = 'projects.showCompleted';
 
 // Dropdown options per project status.
 // 'action' is either a status string ('active', 'paused') or a special verb ('complete', 'reactivate').
@@ -144,7 +214,7 @@ const uploadLabelSx = {
   marginBottom: 3,
 };
 
-function GcodeUploadPanel({ part, onUploaded, filamentTypes, filamentColors, projectMaterial, projectColor }) {
+function GcodeUploadPanel({ part, onUploaded, filamentTypes, filamentColors, projectMaterial, projectColor, projectGroups, groups }) {
   const [file, setFile]             = useState(null);
   const [partsPerPlate, setPPP]     = useState('');
   const [model, setModel]           = useState('');
@@ -155,22 +225,13 @@ function GcodeUploadPanel({ part, onUploaded, filamentTypes, filamentColors, pro
   const [modelOptions, setModelOptions] = useState([]);
   const [amsSlots, setAmsSlots]     = useState([]);
   const [amsSlot, setAmsSlot]       = useState('');
-  const [availableGroups, setAvailableGroups] = useState([]);
-  const [selectedGroups, setSelectedGroups]   = useState([]);  // [] = all groups
+  const [selectedGroups, setSelectedGroups]   = useState([]);  // [] = all groups (or inherits project)
   const [requiredMaterial, setRequiredMaterial] = useState('');
   const [requiredColor, setRequiredColor]       = useState('');
 
   useEffect(() => {
     fetch('/api/models').then(r => r.json()).then(setModelOptions).catch(() => {});
   }, []);
-
-  useEffect(() => {
-    if (!model) { setAvailableGroups([]); setSelectedGroups([]); return; }
-    fetch(`/api/printers/groups?model=${encodeURIComponent(model)}`)
-      .then(r => r.json())
-      .then(groups => { setAvailableGroups(groups); setSelectedGroups([]); })
-      .catch(() => {});
-  }, [model]);
 
   useEffect(() => {
     if (!model) { setAmsSlots([]); setAmsSlot(''); return; }
@@ -394,10 +455,10 @@ function GcodeUploadPanel({ part, onUploaded, filamentTypes, filamentColors, pro
             </select>
           );
         })()}
-        {availableGroups.length > 0 && (
+        {groups.length > 0 && (
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
             <span style={{ fontSize: 11, color: '#475569' }}>Groups:</span>
-            {availableGroups.map(g => (
+            {groups.map(g => (
               <label key={g} style={{ display: 'flex', alignItems: 'center', gap: 3, cursor: 'pointer', fontSize: 12, color: selectedGroups.includes(g) ? '#7dd3fc' : '#64748b' }}>
                 <input
                   type="checkbox"
@@ -408,7 +469,11 @@ function GcodeUploadPanel({ part, onUploaded, filamentTypes, filamentColors, pro
                 {g}
               </label>
             ))}
-            {selectedGroups.length === 0 && <span style={{ fontSize: 11, color: '#334155', fontStyle: 'italic' }}>all groups</span>}
+            {selectedGroups.length === 0 && (
+              <span style={{ fontSize: 11, color: '#334155', fontStyle: 'italic' }}>
+                {projectGroups?.length > 0 ? `(inherits project: ${projectGroups.join(', ')})` : 'all groups'}
+              </span>
+            )}
           </div>
         )}
       </div>
@@ -418,13 +483,12 @@ function GcodeUploadPanel({ part, onUploaded, filamentTypes, filamentColors, pro
   );
 }
 
-function GcodeEstimateRow({ gc, onDelete, onSaved, filamentTypes, filamentColors, projectMaterial, projectColor }) {
+function GcodeEstimateRow({ gc, onDelete, onSaved, filamentTypes, filamentColors, projectMaterial, projectColor, projectGroups, groups }) {
   const [timeDraft, setTimeDraft]         = useState(formatDurationForInput(gc.est_print_secs));
   const [materialDraft, setMaterialDraft] = useState(formatMaterialForInput(gc.material_grams));
   const [parsing, setParsing]             = useState(false);
   const [saving, setSaving]               = useState(false);
   const [error, setError]                 = useState(null);
-  const [availableGroups, setAvailableGroups] = useState([]);
   const [selectedGroups, setSelectedGroups]   = useState(() => {
     try { return gc.allowed_groups ? JSON.parse(gc.allowed_groups) : []; } catch (_) { return []; }
   });
@@ -438,11 +502,6 @@ function GcodeEstimateRow({ gc, onDelete, onSaved, filamentTypes, filamentColors
     setReqColor(gc.required_color || '');
     try { setSelectedGroups(gc.allowed_groups ? JSON.parse(gc.allowed_groups) : []); } catch (_) { setSelectedGroups([]); }
   }, [gc.est_print_secs, gc.material_grams, gc.required_material, gc.required_color, gc.allowed_groups]);
-
-  useEffect(() => {
-    fetch(`/api/printers/groups?model=${encodeURIComponent(gc.printer_model)}`)
-      .then(r => r.json()).then(setAvailableGroups).catch(() => {});
-  }, [gc.printer_model]);
 
   function toggleGroup(g) {
     setSelectedGroups(prev => prev.includes(g) ? prev.filter(x => x !== g) : [...prev, g]);
@@ -485,6 +544,9 @@ function GcodeEstimateRow({ gc, onDelete, onSaved, filamentTypes, filamentColors
     });
     setSaving(false);
     if (res.ok) {
+      // A changed print time changes every block this G-code would produce on the
+      // schedule, so tell an open Schedule page immediately.
+      signalScheduleDirty();
       onSaved?.('Saved');
     } else {
       const d = await res.json();
@@ -596,10 +658,10 @@ function GcodeEstimateRow({ gc, onDelete, onSaved, filamentTypes, filamentColors
             </select>
           );
         })()}
-        {availableGroups.length > 0 && (
+        {groups.length > 0 && (
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
             <span style={{ fontSize: 11, color: '#475569' }}>Groups:</span>
-            {availableGroups.map(g => (
+            {groups.map(g => (
               <label key={g} style={{ display: 'flex', alignItems: 'center', gap: 3, cursor: 'pointer', fontSize: 12, color: selectedGroups.includes(g) ? '#7dd3fc' : '#64748b' }}>
                 <input
                   type="checkbox"
@@ -610,7 +672,11 @@ function GcodeEstimateRow({ gc, onDelete, onSaved, filamentTypes, filamentColors
                 {g}
               </label>
             ))}
-            {selectedGroups.length === 0 && <span style={{ fontSize: 11, color: '#334155', fontStyle: 'italic' }}>all groups</span>}
+            {selectedGroups.length === 0 && (
+              <span style={{ fontSize: 11, color: '#334155', fontStyle: 'italic' }}>
+                {projectGroups?.length > 0 ? `(inherits project: ${projectGroups.join(', ')})` : 'all groups'}
+              </span>
+            )}
           </div>
         )}
       </div>
@@ -620,9 +686,12 @@ function GcodeEstimateRow({ gc, onDelete, onSaved, filamentTypes, filamentColors
   );
 }
 
-function PartDetailsPanel({ part, gcodes, onRefresh, onSaved, onConfirm, filamentTypes, filamentColors, projectMaterial, projectColor }) {
+function PartDetailsPanel({ part, gcodes, onRefresh, onSaved, onConfirm, filamentTypes, filamentColors, projectMaterial, projectColor, projectGroups, groups }) {
   const [have, setHave] = useState(String(part.completed_qty));
   const [need, setNeed] = useState(String(part.target_qty));
+  // Part-level estimated time to print: the schedule's fallback block length for this part
+  // when a G-code has no figure of its own.
+  const [partTime, setPartTime] = useState(formatDurationForInput(part.print_time_seconds));
   const [saving, setSaving] = useState(false);
   const [qtyError, setQtyError] = useState(null);
 
@@ -646,10 +715,36 @@ function PartDetailsPanel({ part, gcodes, onRefresh, onSaved, onConfirm, filamen
     setChecking(false);
   }
 
+  // Any ready printer whose next candidate is this part: that is the only case where
+  // dispatching now would actually start this part.
+  const nextOnSomePrinter = !!dispatchCheck?.gcodes?.some(g =>
+    g.printers.some(p => p.state === 'ready' && p.next_up?.part_id === part.id)
+  );
+  const [dispatching, setDispatching] = useState(false);
+
+  async function dispatchNow() {
+    setDispatching(true);
+    try {
+      const res = await fetch('/api/scheduler/dispatch', { method: 'POST' });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        onSaved?.('Dispatch failed: ' + (body.error || res.status), 'error');
+      } else {
+        onSaved?.('Dispatch requested');
+        onRefresh();
+      }
+    } catch (err) {
+      onSaved?.('Dispatch failed: ' + err.message, 'error');
+    }
+    setDispatching(false);
+    runDispatchCheck();
+  }
+
   useEffect(() => {
     setHave(String(part.completed_qty));
     setNeed(String(part.target_qty));
-  }, [part.completed_qty, part.target_qty]);
+    setPartTime(formatDurationForInput(part.print_time_seconds));
+  }, [part.completed_qty, part.target_qty, part.print_time_seconds]);
 
   async function saveName() {
     if (nameEscapedRef.current) { nameEscapedRef.current = false; return; }
@@ -670,7 +765,9 @@ function PartDetailsPanel({ part, gcodes, onRefresh, onSaved, onConfirm, filamen
     const newNeed = parseInt(need, 10);
     if (isNaN(newHave) || newHave < 0) { setQtyError('Have must be 0 or more.'); return; }
     if (isNaN(newNeed) || newNeed < 1) { setQtyError('Need must be at least 1.'); return; }
-    if (newHave === part.completed_qty && newNeed === part.target_qty) return;
+    const newTime  = partTime.trim();
+    const timeMoved = newTime !== formatDurationForInput(part.print_time_seconds);
+    if (newHave === part.completed_qty && newNeed === part.target_qty && !timeMoved) return;
 
     const wouldClose = newHave >= newNeed;
     if (wouldClose && part.status === 'open') {
@@ -695,7 +792,9 @@ function PartDetailsPanel({ part, gcodes, onRefresh, onSaved, onConfirm, filamen
     const res = await fetch(`/api/parts/${part.id}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ completed_qty: newHave, target_qty: newNeed }),
+      // print_time is always sent so clearing the field clears the estimate; an empty
+      // string means "no estimate", which the schedule draws at its documented default.
+      body: JSON.stringify({ completed_qty: newHave, target_qty: newNeed, print_time: newTime }),
     });
     setSaving(false);
     if (res.ok) {
@@ -759,7 +858,7 @@ function PartDetailsPanel({ part, gcodes, onRefresh, onSaved, onConfirm, filamen
 
       {/* Quantities */}
       <div>
-        <div style={sectionLabel}>Quantities</div>
+        <div style={sectionLabel}>Quantities and Estimate</div>
         <div style={{ display: 'flex', gap: 12, alignItems: 'flex-end', flexWrap: 'wrap' }}>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
             <label style={{ color: '#64748b', fontSize: 12 }}>Have (completed)</label>
@@ -777,6 +876,22 @@ function PartDetailsPanel({ part, gcodes, onRefresh, onSaved, onConfirm, filamen
               onChange={e => setNeed(e.target.value)}
               onKeyDown={e => e.key === 'Enter' && saveQtys()}
               style={{ ...inputSx, width: 90 }}
+            />
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            <label
+              style={{ color: '#64748b', fontSize: 12, cursor: 'help', borderBottom: '1px dotted #334155', alignSelf: 'flex-start' }}
+              title="Estimated time to print one plate, used by the Schedule page. A G-code's own estimate always wins over this; leave it blank and the schedule falls back to 2 hours, marked as unknown."
+            >
+              Est. print time
+            </label>
+            <input
+              type="text"
+              value={partTime}
+              placeholder="2h (default)"
+              onChange={e => setPartTime(e.target.value)}
+              onKeyDown={e => e.key === 'Enter' && saveQtys()}
+              style={{ ...inputSx, width: 120 }}
             />
           </div>
           <button
@@ -811,6 +926,8 @@ function PartDetailsPanel({ part, gcodes, onRefresh, onSaved, onConfirm, filamen
               filamentColors={filamentColors}
               projectMaterial={projectMaterial}
               projectColor={projectColor}
+              projectGroups={projectGroups}
+              groups={groups}
             />
           ))}
         </div>
@@ -826,6 +943,8 @@ function PartDetailsPanel({ part, gcodes, onRefresh, onSaved, onConfirm, filamen
           filamentColors={filamentColors}
           projectMaterial={projectMaterial}
           projectColor={projectColor}
+          projectGroups={projectGroups}
+          groups={groups}
         />
       </div>
 
@@ -850,11 +969,27 @@ function PartDetailsPanel({ part, gcodes, onRefresh, onSaved, onConfirm, filamen
           }}>
             {dispatchCheck.dispatchable ? (
               <>
-                Ready to dispatch — a matching idle printer will pick this up on the next sweep.
+                {nextOnSomePrinter
+                  ? 'Ready to dispatch: a matching printer below has this part next.'
+                  : 'Ready to dispatch once higher-priority work on the matching printers is done.'}
                 {dispatchCheck.notes?.length > 0 && (
                   <ul style={{ margin: '6px 0 0', paddingLeft: 18, color: '#a3b3c9' }}>
                     {dispatchCheck.notes.map((n, i) => <li key={i}>{n}</li>)}
                   </ul>
+                )}
+                {nextOnSomePrinter && (
+                  <div style={{ marginTop: 6 }}>
+                    <button
+                      onClick={dispatchNow}
+                      disabled={dispatching}
+                      style={{
+                        background: '#2563eb', color: '#fff', border: 'none', borderRadius: 4,
+                        padding: '4px 10px', fontSize: 12, cursor: dispatching ? 'wait' : 'pointer',
+                      }}
+                    >
+                      {dispatching ? 'Dispatching…' : 'Dispatch now'}
+                    </button>
+                  </div>
                 )}
               </>
             ) : (
@@ -862,6 +997,7 @@ function PartDetailsPanel({ part, gcodes, onRefresh, onSaved, onConfirm, filamen
                 {dispatchCheck.reasons.map((r, i) => <li key={i}>{r}</li>)}
               </ul>
             )}
+            <PrinterMatchList gcodes={dispatchCheck.gcodes} partId={part.id} />
           </div>
         )}
       </div>
@@ -875,8 +1011,24 @@ export default function Projects() {
   const [projects, setProjects]           = useState([]);
   const [loading, setLoading]             = useState(true);
 
+  // List filters: only Active shows by default (see SHOW_*_KEY above)
+  const [showDraft, setShowDraft] = useState(() => {
+    try { return JSON.parse(localStorage.getItem(SHOW_DRAFT_KEY) || 'false'); }
+    catch (_) { return false; }
+  });
+  const [showPaused, setShowPaused] = useState(() => {
+    try { return JSON.parse(localStorage.getItem(SHOW_PAUSED_KEY) || 'false'); }
+    catch (_) { return false; }
+  });
+  const [showCompleted, setShowCompleted] = useState(() => {
+    try { return JSON.parse(localStorage.getItem(SHOW_COMPLETED_KEY) || 'false'); }
+    catch (_) { return false; }
+  });
+
   // Detail view
-  const [selectedId, setSelectedId]       = useState(null);
+  // The part audit page links back here with the part's project to reopen.
+  const location = useLocation();
+  const [selectedId, setSelectedId]       = useState(() => location.state?.openProjectId ?? null);
   const [detailProject, setDetailProject] = useState(null);
   const [parts, setParts]                 = useState([]);
   const [gcodesMap, setGcodesMap]         = useState({});
@@ -889,7 +1041,9 @@ export default function Projects() {
   // Add part form
   const [newPartName, setNewPartName]     = useState('');
   const [newPartQty, setNewPartQty]       = useState('');
+  const [newPartTime, setNewPartTime]     = useState('');
   const [addingPart, setAddingPart]       = useState(false);
+  const [addPartError, setAddPartError]   = useState(null);
 
   // Details panels (set of open part IDs)
   const [openPanels, setOpenPanels]       = useState(new Set());
@@ -905,14 +1059,24 @@ export default function Projects() {
   const [dupName,       setDupName]       = useState('');
   const [duplicating,   setDuplicating]   = useState(false);
 
-  // Filament library — fetched once here, passed down to avoid per-gcode-row fetches
+  // Filament library and group registry: fetched once here, passed down to
+  // avoid per-gcode-row fetches. The group registry is model-independent (a
+  // group is a persisted entity, not derived from which printers currently
+  // carry it), so unlike the old per-model /api/printers/groups call this
+  // never needs to re-fetch when a gcode's target model changes.
   const [filamentTypes,  setFilamentTypes]  = useState([]);
   const [filamentColors, setFilamentColors] = useState([]);
+  const [allGroups,      setAllGroups]      = useState([]);
 
   useEffect(() => {
     fetch('/api/filaments/types').then(r => r.json()).then(setFilamentTypes).catch(() => {});
     fetch('/api/filaments/colors').then(r => r.json()).then(setFilamentColors).catch(() => {});
+    fetch('/api/groups').then(r => r.json()).then(groups => setAllGroups(groups.map(g => g.name))).catch(() => {});
   }, []);
+
+  function toggleShowDraft(v)     { setShowDraft(v);     localStorage.setItem(SHOW_DRAFT_KEY, JSON.stringify(v)); }
+  function toggleShowPaused(v)    { setShowPaused(v);    localStorage.setItem(SHOW_PAUSED_KEY, JSON.stringify(v)); }
+  function toggleShowCompleted(v) { setShowCompleted(v); localStorage.setItem(SHOW_COMPLETED_KEY, JSON.stringify(v)); }
 
   // Drag-and-drop reorder state
   const [projectDragSrc,  setProjectDragSrc]  = useState(null);
@@ -1153,14 +1317,31 @@ export default function Projects() {
   async function addPart() {
     if (!newPartName.trim() || !newPartQty) return;
     setAddingPart(true);
-    await fetch('/api/parts', {
+    setAddPartError(null);
+    const res = await fetch('/api/parts', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ project_id: selectedId, name: newPartName.trim(), target_qty: parseInt(newPartQty, 10) }),
+      body: JSON.stringify({
+        project_id: selectedId,
+        name: newPartName.trim(),
+        target_qty: parseInt(newPartQty, 10),
+        // Optional: an unparseable value is rejected by the server rather than silently
+        // dropped, so the operator finds out here instead of on the Schedule page.
+        print_time: newPartTime.trim() || undefined,
+      }),
     });
-    setNewPartName(''); setNewPartQty('');
     setAddingPart(false);
-    await fetchDetail(selectedId);
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      setAddPartError(body.error || 'Could not add the part.');
+      return;
+    }
+    setNewPartName(''); setNewPartQty(''); setNewPartTime('');
+    // Adding a part can flip the parent project from completed back to active (server-side):
+    // refresh the list too, same as every other status-changing action, so the cached
+    // projects array doesn't keep showing "Completed" until some unrelated refresh happens.
+    await Promise.all([fetchDetail(selectedId), fetchProjects()]);
+    signalScheduleDirty();
     showToast('Part added');
   }
 
@@ -1186,6 +1367,15 @@ export default function Projects() {
     await fetchDetail(detailProject.id);
   }
 
+  async function saveProjectGroups(groups) {
+    await fetch(`/api/projects/${detailProject.id}/groups`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ allowed_groups: groups }),
+    });
+    await fetchDetail(detailProject.id);
+  }
+
   async function saveProjectName() {
     if (renameEscapedRef.current) { renameEscapedRef.current = false; return; }
     const trimmed = projectNameDraft.trim();
@@ -1203,6 +1393,16 @@ export default function Projects() {
 
   // ─── List view ───────────────────────────────────────────────────────────────
   if (selectedId == null) {
+    const draftCount     = projects.filter(p => p.status === 'draft').length;
+    const pausedCount    = projects.filter(p => p.status === 'paused').length;
+    const completedCount = projects.filter(p => p.status === 'completed').length;
+    const visibleProjects = projects.filter(p =>
+      p.status === 'active' ||
+      (p.status === 'draft'     && showDraft) ||
+      (p.status === 'paused'    && showPaused) ||
+      (p.status === 'completed' && showCompleted)
+    );
+
     return (
       <div>
         {toastEl}
@@ -1286,6 +1486,29 @@ export default function Projects() {
           </button>
         </div>
 
+        {(draftCount > 0 || pausedCount > 0 || completedCount > 0) && (
+          <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', marginBottom: 16 }}>
+            {draftCount > 0 && (
+              <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#94a3b8', cursor: 'pointer' }}>
+                <input type="checkbox" checked={showDraft} onChange={e => toggleShowDraft(e.target.checked)} style={{ accentColor: '#3b82f6' }} />
+                Show drafts ({draftCount})
+              </label>
+            )}
+            {pausedCount > 0 && (
+              <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#94a3b8', cursor: 'pointer' }}>
+                <input type="checkbox" checked={showPaused} onChange={e => toggleShowPaused(e.target.checked)} style={{ accentColor: '#3b82f6' }} />
+                Show paused ({pausedCount})
+              </label>
+            )}
+            {completedCount > 0 && (
+              <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#94a3b8', cursor: 'pointer' }}>
+                <input type="checkbox" checked={showCompleted} onChange={e => toggleShowCompleted(e.target.checked)} style={{ accentColor: '#3b82f6' }} />
+                Show completed ({completedCount})
+              </label>
+            )}
+          </div>
+        )}
+
         {showNewForm && (
           <div style={{ background: '#1e2433', border: '1px solid #2d3748', borderRadius: 8, padding: 16, marginBottom: 16, display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'flex-end' }}>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
@@ -1341,9 +1564,15 @@ export default function Projects() {
             }
           />
         )}
+        {!loading && projects.length > 0 && visibleProjects.length === 0 && (
+          <EmptyState
+            title="No active projects"
+            hint="Every project here is Draft, Paused, or Completed. Check a box above to show them."
+          />
+        )}
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-          {projects.map(p => {
+          {visibleProjects.map(p => {
             const s = PROJECT_STATUS[p.status] || PROJECT_STATUS.draft;
             const isDragging = projectDragSrc === p.id;
             const isOver     = projectDragOver === p.id && !isDragging;
@@ -1414,6 +1643,9 @@ export default function Projects() {
 
   // ─── Detail view ─────────────────────────────────────────────────────────────
   if (!detailProject) return <p style={{ color: '#64748b' }}>Loading…</p>;
+
+  let projectGroups = [];
+  try { projectGroups = detailProject.allowed_groups ? JSON.parse(detailProject.allowed_groups) : []; } catch (_) {}
 
   return (
     <div>
@@ -1487,6 +1719,35 @@ export default function Projects() {
         </div>
       )}
 
+      {/* Project-level group defaults */}
+      {allGroups.length > 0 && (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 20, flexWrap: 'wrap' }}>
+          <span style={{ fontSize: 12, color: '#64748b', flexShrink: 0 }}>Groups:</span>
+          {allGroups.map(g => (
+            <label key={g} style={{ display: 'flex', alignItems: 'center', gap: 3, cursor: 'pointer', fontSize: 12, color: projectGroups.includes(g) ? '#7dd3fc' : '#64748b' }}>
+              <input
+                type="checkbox"
+                checked={projectGroups.includes(g)}
+                onChange={() => {
+                  const next = projectGroups.includes(g)
+                    ? projectGroups.filter(x => x !== g)
+                    : [...projectGroups, g];
+                  saveProjectGroups(next);
+                }}
+                style={{ accentColor: '#3b82f6' }}
+              />
+              {g}
+            </label>
+          ))}
+          {projectGroups.length === 0 && <span style={{ fontSize: 11, color: '#334155', fontStyle: 'italic' }}>all groups</span>}
+          {projectGroups.length > 0 && (
+            <span style={{ fontSize: 11, color: '#475569', fontStyle: 'italic' }}>
+              applies to all gcodes in this project unless overridden per-gcode
+            </span>
+          )}
+        </div>
+      )}
+
       {/* Parts */}
       <h2 style={{ fontSize: 14, fontWeight: 700, color: '#94a3b8', textTransform: 'uppercase', letterSpacing: 1, marginBottom: 10 }}>
         Parts
@@ -1538,8 +1799,15 @@ export default function Projects() {
                 <span style={{ fontWeight: 600, fontSize: 14 }}>{part.name}</span>
               </div>
 
-              {/* Progress */}
-              <div style={{ flex: 1, minWidth: 0 }}>
+              {/* Progress: links to the part's audit trail. draggable={false} so a drag
+                  started here still reorders the row instead of dragging the link. */}
+              <Link
+                to={`/parts/${part.id}/audit`}
+                draggable={false}
+                title="View audit trail: how this count was built, by printer and job"
+                className="part-progress-link"
+                style={{ flex: 1, minWidth: 0, color: 'inherit', textDecoration: 'none', borderRadius: 4 }}
+              >
                 <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: '#94a3b8', marginBottom: 3 }}>
                   <span>
                     {part.completed_qty}
@@ -1549,7 +1817,10 @@ export default function Projects() {
                     {' / '}
                     {part.target_qty}
                   </span>
-                  <span>{pct}%</span>
+                  <span>
+                    {pct}%
+                    <span style={{ color: '#3b82f6', marginLeft: 8, fontWeight: 600 }}>Audit ›</span>
+                  </span>
                 </div>
                 <div style={{ position: 'relative', background: '#0f172a', borderRadius: 4, height: 8 }}>
                   {/* Completed segment */}
@@ -1580,7 +1851,7 @@ export default function Projects() {
                     }} />
                   )}
                 </div>
-              </div>
+              </Link>
 
               {/* Status indicator — dot + text (not a pill, so it doesn't read as a button
                   next to the Details toggle). Fixed width keeps bar length consistent. */}
@@ -1625,13 +1896,24 @@ export default function Projects() {
               <PartDetailsPanel
                 part={part}
                 gcodes={partGs}
-                onRefresh={() => fetchDetail(selectedId)}
+                // saveQtys() below can reopen a closed part and, server-side, reactivate a
+                // completed project (raising target_qty above completed_qty), same as
+                // addPart(). Refresh the list too so it doesn't keep showing "Completed"
+                // until some unrelated refresh happens. saveName()/deleteGcode() share this
+                // same onRefresh and never change project status, so the extra fetchProjects()
+                // call there is just a harmless no-op refresh.
+                // signalScheduleDirty covers everything routed through this refresh:
+                // quantity edits, G-code uploads and deletions. Each one changes what the
+                // forward schedule would project.
+                onRefresh={() => { fetchDetail(selectedId); fetchProjects(); signalScheduleDirty(); }}
                 onSaved={showToast}
                 onConfirm={confirm}
                 filamentTypes={filamentTypes}
                 filamentColors={filamentColors}
                 projectMaterial={detailProject.required_material || ''}
                 projectColor={detailProject.required_color || ''}
+                projectGroups={projectGroups}
+                groups={allGroups}
               />
             )}
           </div>
@@ -1667,6 +1949,22 @@ export default function Projects() {
               style={{ ...inputSx, width: 100 }}
             />
           </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            <label
+              style={{ color: '#64748b', fontSize: 12, cursor: 'help', borderBottom: '1px dotted #334155', alignSelf: 'flex-start' }}
+              title="Optional. Estimated time to print one plate, used to size this part's blocks on the Schedule page. Uploading a sliced file later replaces it with the slicer's own figure. Leave blank to use 2 hours, marked as unknown on the schedule."
+            >
+              Est. print time
+            </label>
+            <input
+              type="text"
+              value={newPartTime}
+              onChange={(e) => setNewPartTime(e.target.value)}
+              placeholder="2h (default)"
+              onKeyDown={(e) => e.key === 'Enter' && addPart()}
+              style={{ ...inputSx, width: 120 }}
+            />
+          </div>
           <button
             onClick={addPart}
             disabled={addingPart}
@@ -1680,6 +1978,10 @@ export default function Projects() {
             Add Part
           </button>
         </div>
+        <p style={{ margin: '8px 0 0', fontSize: 11, color: '#475569' }}>
+          The estimate is optional and only shapes the Schedule page. Formats: <span className="mono">2h15m</span>, <span className="mono">90m</span>, <span className="mono">1:30:00</span>.
+        </p>
+        {addPartError && <p style={{ color: '#f87171', fontSize: 12, margin: '6px 0 0' }}>{addPartError}</p>}
       </div>
     </div>
   );

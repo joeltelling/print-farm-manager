@@ -1,6 +1,7 @@
 const express = require('express');
 const path    = require('path');
 const fs      = require('fs');
+const partLedger = require('../partLedger');
 const router  = express.Router();
 
 const GCODE_DIR = path.join(__dirname, '..', 'gcode');
@@ -56,6 +57,29 @@ module.exports = (db, scheduler = null) => {
     db.prepare(`
       UPDATE projects SET required_material = ?, required_color = ?, updated_at = ? WHERE id = ?
     `).run(mat, col, Date.now(), project.id);
+    // Changing the project's filament can make an already-idle printer a match; idle
+    // printers never re-ask on their own, so sweep now.
+    if (scheduler) scheduler.sweepIdlePrinters();
+    res.json(db.prepare('SELECT * FROM projects WHERE id = ?').get(project.id));
+  });
+
+  // Set project-level group defaults: cascades to every gcode in this project
+  // that doesn't set its own allowed_groups override (see scheduler.js's
+  // COALESCE(gcodes.allowed_groups, projects.allowed_groups)). Empty selection
+  // stores NULL, never '[]': COALESCE(...) = '[]' would be non-NULL and match
+  // zero printers, silently freezing dispatch for the whole project.
+  router.put('/:id/groups', (req, res) => {
+    const project = db.prepare('SELECT * FROM projects WHERE id = ?').get(req.params.id);
+    if (!project) return res.status(404).json({ error: 'Project not found' });
+    const arr = Array.isArray(req.body?.allowed_groups)
+      ? req.body.allowed_groups.map(s => String(s).trim()).filter(Boolean)
+      : [];
+    const value = arr.length > 0 ? JSON.stringify(arr) : null;
+    db.prepare(`
+      UPDATE projects SET allowed_groups = ?, updated_at = ? WHERE id = ?
+    `).run(value, Date.now(), project.id);
+    // Same reason as the filament route above: a newly allowed group may contain an idle printer.
+    if (scheduler) scheduler.sweepIdlePrinters();
     res.json(db.prepare('SELECT * FROM projects WHERE id = ?').get(project.id));
   });
 
@@ -95,6 +119,7 @@ module.exports = (db, scheduler = null) => {
           db.prepare('DELETE FROM gcodes WHERE id = ?').run(gcode.id);
         }
 
+        partLedger.deleteForPart(db, part.id);
         db.prepare('DELETE FROM parts WHERE id = ?').run(part.id);
       }
       db.prepare('DELETE FROM projects WHERE id = ?').run(project.id);
@@ -147,13 +172,24 @@ module.exports = (db, scheduler = null) => {
       WHERE project_id = ? AND status = 'closed' AND completed_qty < target_qty
     `).all(project.id);
 
-    if (eligible.length === 0) {
+    // Parts that are already open with remaining qty don't need a status flip, but they
+    // do mean there's real work left: e.g. a part added (or reopened by an edit) after
+    // the project completed. Without this, reactivate would wrongly report
+    // nothing_to_reopen and leave the project (and that part's jobs) stuck uncompleted.
+    const openRemaining = db.prepare(`
+      SELECT COUNT(*) AS count FROM parts
+      WHERE project_id = ? AND status = 'open' AND completed_qty < target_qty
+    `).get(project.id).count;
+
+    if (eligible.length === 0 && openRemaining === 0) {
       return res.json({ nothing_to_reopen: true, project });
     }
 
-    const placeholders = eligible.map(() => '?').join(',');
-    db.prepare(`UPDATE parts SET status = 'open', updated_at = ? WHERE id IN (${placeholders})`)
-      .run(now, ...eligible.map(p => p.id));
+    if (eligible.length > 0) {
+      const placeholders = eligible.map(() => '?').join(',');
+      db.prepare(`UPDATE parts SET status = 'open', updated_at = ? WHERE id IN (${placeholders})`)
+        .run(now, ...eligible.map(p => p.id));
+    }
 
     db.prepare("UPDATE projects SET status = 'active', updated_at = ? WHERE id = ?").run(now, project.id);
     console.log(`[server] Project ${project.id} "${project.name}" re-activated — ${eligible.length} part(s) reopened`);

@@ -2,6 +2,498 @@
 
 ---
 
+## 2026-12-31: dependency security pass, including the react-router v7 upgrade
+
+A triage of the Dependabot backlog after the open-source release found 45 open alerts on main (3 critical, 17 high). Each open Dependabot PR was checked against how this app uses the package, its changelog was read for breaking changes, and the merged set was run through the full server suite and a client build. Bumps that main had already covered, or that a newer bump made redundant, were closed instead of merged.
+
+**react-router v7.** The 2026-09-01 pass left `react-router-dom` on 6.x because the two advisories against it (open redirect and constructor injection) have no 6.x fix, only the v7 major. This app uses plain declarative routing (`BrowserRouter`, `Routes`, `Route`, `NavLink`, `Link`, `useNavigate`, `useParams`, `useLocation`, `useSearchParams`) with no splat routes, relative links, lazy routes, or data-router loaders, which are the patterns the official v6 to v7 upgrade guide lists as behavior changes. No source change was needed.
+
+**Held back: `basic-ftp` 5 to 6** (#100). It is a major bump of the library every Bambu upload goes through, it changes data-connection host handling, and the driver tests mock it. It waits for one real Bambu upload, print start, and file delete on the new version.
+
+Verified with the full server test suite (46 suites, 714 tests) and a client production build on Node 22. Not yet run on the production farm: after updating, click through each page once and send one print to a printer of each brand.
+
+### Changes
+- `client/package.json`, `client/package-lock.json`: `react-router-dom` and `react-router` 6.30.6 to 7.18.8 (#101); `vite` 8.0.16 to 8.4.4, which also lifts `postcss` and `source-map-js` (#104).
+- `package.json`, `package-lock.json`: `axios` 1.20.0 to 1.22.0, which brings `follow-redirects` 1.16.3 (#106); `papaparse` 5.5.3 to 5.7.1, fixing a CSV import parsing DoS (#105); `multer` 2.2.0 to 2.5.0 (#95); `express` 4.22.3 with `qs` (#98); `body-parser` 1.20.9 (#99); `cross-spawn` 7.1.2, two Windows argument-injection fixes (#103); `proxy-addr` 2.0.8 (#88); `ws` 8.23.4 (#109); `ip-address` 10.7.6 (#96); `semver` 6.3.2 (#107).
+- `docs/web-app.md`: dependency table shows `react-router-dom` ^7.18.8.
+
+## 2026-10-11: automatic snapshots only when the database changed
+
+Joel came back to the farm after it had sat idle for over a week between jobs and found the server console full of nothing but `[backup] Saved` and `[backup] Pruned` lines. `server/backup.js` wrote a full database snapshot every hour regardless of activity and kept the newest 24, so a quiet farm produced 48 identical log lines a day. Worse, all 24 kept snapshots were copies of the idle state: the last snapshot from before the farm went quiet aged out after a single day.
+
+The hourly timer now only checks. A snapshot is taken when the database changed since the last one: a row inserted, updated or deleted through the server's connection (`total_changes()`), or a commit from another connection (`PRAGMA data_version`, for example `audit-dry-run.js --repair --apply`). Unchanged checks log nothing. A snapshot is still always taken at startup, and a failed one is retried at the next check. Retention is unchanged at 24 files, but they are now the last 24 distinct states: about a day of hourly history while printing, reaching back weeks when idle.
+
+On an idle farm the poller writes only when a printer's status actually changes, so a printer dropping offline or coming back still produces one snapshot for that hour. Server-only change; no route, schema, or part-count path touched. Covered by tests against real database files; not yet run on the farm.
+
+### Changes
+- `server/backup.js`: change detection via `total_changes()` and `data_version`; `runBackup()` takes `force` and `dir` options and reports saved, skipped, or error; startup snapshot forced; `pruneOldBackups()` takes a directory.
+- `server/tests/backup-schedule.test.js` (new): startup snapshot, idle checks skipped and silent, writes from the server and from another connection, no-op writes, retry after failure, readable snapshot, pruning.
+- `docs/server.md`: Automatic Database Snapshots section and startup step. `docs/installation.md`: Backup section mentions the automatic snapshots.
+
+---
+
+## 2026-09-30: Print Queue page under Fleet
+
+The dispatch check on the Projects page explains one part at a time, and the Schedule page shows time rather than eligibility. Neither answers the question an operator asks walking the floor: "what is waiting, in what order, and which printers can take it?" The new Print Queue page (sidebar, indented under Fleet, at `/fleet/queue`) lists every open part of every active project in the scheduler's own order, with a tag for each printer that matches the part (model, group, loaded filament) coloured by whether it is ready, busy, or awaiting sign-off. `NEXT` marks a ready printer that would print this part on its next dispatch. A part with no matching printer shows why instead: no G-code, no active printer of that model, none in the allowed groups, or none with the required filament loaded.
+
+**One set of rules.** The per-part logic behind `GET /api/parts/:id/dispatch-status` moved into a shared `diagnosePart` in `server/routes/parts.js`, and the new `GET /api/parts/queue` calls it for every queued part, so the queue and the dispatch check cannot disagree. Each request computes "what would this printer print next" once per printer rather than once per part.
+
+**One behaviour change to the dispatch check.** A printer holding an `uploading` or `printing` job row now counts as busy even while its last polled status still says IDLE or FINISHED. The scheduler already refuses to dispatch to such a printer (it checks the job row before reserving), so the check was briefly calling a just-dispatched printer ready when it was not. Matching printers still come from the same model, group, and filament rules.
+
+**Freshness.** The queue is built from the same inputs as the forward schedule, so it reuses the schedule fingerprint: the response carries `version`, and the page polls `GET /api/schedule/version` every 5 s and shows "Recalculating queue" when it moves, rather than waiting on a 15 s timer.
+
+Read-only: nothing here writes to the database, dispatches, touches holds, or changes any path that credits `completed_qty`. Verified by the test suite and against a client build; not yet exercised on the production farm.
+
+### Changes
+- `server/routes/parts.js`: `diagnosePart` and a per-request context (active-job printer set, cached next-up per printer) shared by `dispatch-status` and the new `GET /queue`, declared above `/:id`; printer objects gain `model`, G-code entries gain `mismatch`; blocker strings reworded without dashes.
+- `client/src/pages/PrintQueue.jsx` (new): the Print Queue page.
+- `client/src/App.jsx`: `/fleet/queue` route; sidebar sub-item support (`child: true`), with Fleet set to `end` so only the open page highlights.
+- `server/tests/print-queue.test.js` (new, 9 tests): route not shadowed by `/:id`, selection and ordering, match states, job-row busy, each no-match reason, blocker, version change.
+- `server/tests/dispatch-status.test.js`: inline `jobs` schema gained `printer_id`, which the busy check reads.
+- `docs/api.md`, `docs/web-app.md`, `docs/README.md`: documented the endpoint, the response additions, the page, and the nav sub-item.
+
+## 2026-09-30: confirming the same good-part count twice applied it twice
+
+Set Ready and Complete and Decommission treated the operator's "N good" as "N fewer than a full plate": the server compared it to `parts_per_plate`, and the Fleet page always pre-filled the full plate. If a printer was held again for the same finished print after a correction (for example 3 of 4 good), retyping 3 subtracted another part. The 2026-09-25 mark-failed fix deliberately left this alone, because switching the server to the ledger net while the page still pre-filled the full plate would have turned a routine confirm into a phantom +1.
+
+Now the count is the plate's **total** good parts, and the page and server agree on which job it is for:
+
+- `GET /api/printers` reports, for held printers, the finished job a confirmation would correct (`confirm_job_id`), its plate size, and what it currently counts for (`confirm_credited`, its ledger net). The job comes from `finishedConfirmTarget()` in the new `server/confirmCount.js`, which is now also the rule Set Ready itself uses, so there is one copy.
+- The Fleet page pre-fills the count with `confirm_credited` and sends `confirm_job_id` back as `job_id`.
+- With a `job_id`, the server applies the confirmed count minus what the job currently counts for. 24 of 25 still subtracts 1; confirming the pre-filled value, or the same correction again, changes nothing; raising a correction back up credits only the difference. If the `job_id` no longer names the job being corrected (a newer finish, a print started, or a stop on the printer since the page loaded), the request is refused with 409 before anything changes, and the page asks the operator to refresh.
+- Requests without a `job_id` (an old browser tab left open, or a script) keep the previous behavior exactly.
+
+Each correction is still backed by one operator confirmation of one specific finished job, and because the count is now a total it is idempotent: repeating it, or a printer being held again, cannot move the count. Missed-finish, connection-drop, stopped-on-printer, and stalled-upload credits are unchanged. Against Joel's 2026-09-29 20:00 farm backup, every printer with a confirm target pre-fills the full plate, so day-to-day confirms look and behave as before.
+
+Checked end to end in the running app on demo data, through the real Set Ready endpoint: a 4-part plate confirmed as 3 took the part from 51 to 50; held again, the card pre-filled 3 and confirming left it at 50 with a single "Count corrected" ledger row; a page made stale by a newer finish got the 409 toast and the count stayed at 50. Not yet run on the farm.
+
+### Changes
+- `server/confirmCount.js` (new): `finishedConfirmTarget()`, `applyConfirmedCount()`, and the `job_id` check.
+- `server/index.js`: set-ready uses the shared target rule, refuses a stale `job_id` with 409, and applies the count through `applyConfirmedCount()`.
+- `server/routes/printers.js`: complete-and-decommission does the same; `GET /api/printers` adds `confirm_job_id`, `confirm_parts_per_plate`, `confirm_credited` for held printers.
+- `client/src/pages/Fleet.jsx`: pre-fills the count from `confirm_credited`, sends `job_id` with Set Ready and Complete and Decommission, and refetches after a 409.
+- `server/tests/confirm-count.test.js` (new): target rule, total vs legacy counts, the new printer fields, and complete-and-decommission with a current, repeated, stale, and absent `job_id` (the repeat and stale cases fail against the old route).
+- `docs/api.md`, `docs/web-app.md`, `docs/database.md`: documented the total count, `job_id`, the 409, and the new printer fields.
+
+---
+
+## 2026-09-30: ledger repair for credits made while untracked code ran
+
+The audit page on the farm showed its reconciliation banner for part 166 ("SKU2 - Main", AgXRP 200 SKU1 SKU2): completed 93, ledger 89. Cause, confirmed from the 2026-09-29 20:00 hourly backup: while switching the farm back to `main`, `update.bat` ran once before the audit trail PR was merged, restarting the pre-ledger code for about a minute. Four finished jobs (MK4S_01, 02, 04, 05, finished 5:37:13 to 5:37:43 PM local) were credited to `completed_qty` by that code with no ledger rows. The next `update.bat` brought the ledger back, but the startup rebuild skips parts that already have rows. Counts were right throughout; only the history was missing those four rows. No other part was affected.
+
+New `repairMismatchedLedgers()`, run through `audit-dry-run.js --repair` (preview) and `--repair --apply`. For each part whose ledger does not add up, each finished job with no ledger rows gets a `recovered_job` row at its finish time, with its running total continuing from the row before it. Rows written after the gap already carry the true total, so none are changed. Anything still unexplained gets one labelled `baseline` row. It never changes `completed_qty`. Checked against a copy of that backup: the four jobs recovered as 86 to 89, the 5:38 PM row continues at 90, the part reconciles, and a second run is a no-op.
+
+Deliberately manual rather than run at startup: an automatic heal would also hide a future bug that changes a count without recording it, which is what the reconciliation check is for.
+
+### Changes
+- `server/partLedger.js`: `repairMismatchedLedgers()` and the `recovered_job` source (counted as a credited plate in the audit summary).
+- `server/scripts/audit-dry-run.js`: `--repair` (preview) and `--repair --apply`.
+- `client/src/pages/PartAudit.jsx`: "Finished (recovered)" badge.
+- `server/tests/part-ledger.test.js`: repair preview, apply with continuous running totals and untouched existing rows, idempotence, the unexplained-change baseline, consistent parts left alone, and the audit summary.
+- `docs/database.md`, `docs/api.md`, `docs/web-app.md`: documented the repair and the new source.
+
+---
+## 2026-09-29: Filament and targeting edits dispatch immediately; the dispatch check shows which printer matches
+
+Reported on the farm: a project and a printer were both set to PETG, the part's "Why isn't this printing?" check said it was ready and that a matching printer would pick it up, and nothing printed. There was also no way to tell from the check which printer it meant.
+
+**Root cause.** An idle printer only asks the scheduler for work when the poller sees it transition into IDLE (the `printerIdle` event). Loading PETG on a printer that is already idle, or setting a project's filament or groups, changed eligibility without any transition, and none of those routes swept. The printer sat idle next to a matching part until some unrelated event (an upload, a project activation, a restart) ran a sweep. The check's promise of "the next sweep" was therefore misleading: there is no periodic sweep.
+
+**Fix.** `PUT /api/printers/:id` now sweeps when loaded material, loaded color, group, or model changes; `PUT /api/projects/:id/filament` and `/groups` always sweep; `PUT /api/gcodes/:id` sweeps when its targeting changes. The sweep already filters to idle, unheld, active printers, so this only ever dispatches where an IDLE transition would have. Printer material and color are also trimmed on the way in, since matching is exact string equality and `"PETG "` would silently never match `"PETG"`.
+
+**Printer match list.** `GET /api/parts/:id/dispatch-status` now also returns, per G-code, every active printer of that model with its match state (ready, busy, held, wrong filament, wrong group), what it has loaded, and for ready printers what the scheduler would actually hand it next. That next-up answer comes from the shared candidate query in `server/candidate-query.js` plus the same ceiling skip as `_reserveJob`, so it cannot disagree with dispatch. It exposes a second way "ready" could be misleading: a matching printer that will print a higher-priority part first. The check now says so instead of promising this part. On the Projects page each printer name links to its detail page, and a Dispatch now button appears when a ready printer has this part next.
+
+No change to hold semantics or any path that credits `completed_qty`. Verified by the test suite and against seeded demo data; not yet exercised on the production farm.
+
+### Changes
+- `server/routes/printers.js`: factory takes an optional scheduler; sweep after a targeting-relevant edit; `cleanFilament` trims material and color on create and update.
+- `server/routes/projects.js`: sweep after `PUT /:id/filament` and `PUT /:id/groups`.
+- `server/routes/gcodes.js`: sweep after `PUT /:id` when group, material, or color targeting changes.
+- `server/index.js`: printers router mounted with the scheduler, alongside projects, parts, and gcodes.
+- `server/routes/parts.js`: dispatch-status returns `gcodes[].printers[]` with `state` and `next_up`, and a note when higher-priority work is ahead on every ready printer.
+- `client/src/pages/Projects.jsx`: `PrinterMatchList` under the dispatch check, linked printer names, honest ready message, Dispatch now button.
+- `server/tests/targeting-sweep.test.js` (new, 11 tests): sweep and no-sweep cases for all four routes, trimming, 404 without a sweep.
+- `server/tests/dispatch-status.test.js`: 4 new tests for match states, next-up, higher-priority note, and the ceiling skip; schema gained the columns the shared candidate query reads.
+- `docs/api.md`, `docs/web-app.md`: documented the sweeps, trimming, the new response fields, and the printer list.
+
+## 2026-09-25: mark-job-failure deducted the full plate after a count correction
+
+Found while building the part audit trail and reproduced in a test: on a part at 10 whose last plate held 4, Complete and Decommission with 3 of 4 good correctly took the count to 9, but marking that same job failed then deducted the full plate (to 5) instead of the 3 it actually contributed (to 6), leaving the part one short. mark-job-failure assumed a finished job always contributes exactly `parts_per_plate`.
+
+Fixed with the new `partLedger.jobNetCredit()`, which sums a job's `part_qty_ledger` rows: exactly what it contributes to the count right now. mark-job-failure deducts that, and nothing when it is 0. For an uncorrected job the net is the full plate, so normal behavior is unchanged: against Joel's 2026-09-24 farm backup, all 9,203 finished jobs have a net credit equal to their `parts_per_plate` after the rebuild. A job with no ledger rows falls back to `parts_per_plate`. The deduction is still backed by one operator action on one job, and the endpoint only matches `finished` jobs and flips them to `failed`, so it cannot fire twice for the same job. It can only ever deduct less than before, never credit.
+
+Deliberately not changed: Set Ready and Complete and Decommission still apply `confirmed_qty` against `parts_per_plate`. Switching them to the net credit was tried and backed out. The Fleet page pre-fills `confirmed_qty` with the full plate, so on a printer re-held against the same finished job, a net-based difference would turn a routine confirm into a phantom +1 re-credit of the earlier correction. The remaining, pre-existing edge (typing the same correction twice on a re-held printer applies it twice) needs the Fleet pre-fill to show the job's current net credit first, and is left for Joel to decide on. A new test pins the safe behavior: confirming the pre-filled full plate after a correction adds nothing.
+
+### Changes
+- `server/partLedger.js`: `jobNetCredit()`.
+- `server/routes/printers.js`: mark-job-failure deducts the job's net credit; comment on complete-and-decommission explaining why it stays against `parts_per_plate`.
+- `server/tests/printers-decommission.test.js`: regression test for mark-failed after a correction (fails before the fix: 5 instead of 6), a plate confirmed as 0, the no-ledger fallback, and the pre-fill safety pin.
+- `server/tests/part-ledger.test.js`: `jobNetCredit` unit tests.
+- `docs/api.md`: mark-job-failure deducts the net credit; complete-and-decommission's normal case now documents its existing `confirmed_qty` correction. `docs/database.md`: job net credit.
+
+---
+
+## 2026-09-25: audit trail fixes from the first real-data run
+
+First real run of `server/scripts/audit-dry-run.js`, against Joel's 2026-09-24 23:00 hourly farm backup (158 parts, 9,203 finished jobs): zero mismatches, no completed counts changed, 9,203 rebuilt job rows and 35 baseline rows. With `--db <file>`, the script rebuilds that file in place, but its closing line still said the snapshot "can be deleted" and implied nothing had been written. It now says the file passed was modified and the live DB was not.
+
+Previewing the audit page on that backup also surfaced two things the demo data hid, both fixed before the ledger reaches the farm:
+
+- Baseline rows were dated at the moment of the rebuild, which pinned months-old corrections to upgrade day. Part 94 ("v2.3 Battery Clip", July 300 Polymaker) has 20 finished 25-part plates (500) against a count of 300, last touched on 2026-06-29; its -200 baseline showed as a drop on 2026-09-25. Baseline rows are now dated at the part's `updated_at`, clamped to no earlier than its last rebuilt job and no later than the rebuild.
+- For a closed part, the chart's time axis still ran to today, squeezing a May to June print run into the left sixth of the chart. Closed parts now end the axis at their last event; open parts still run to now.
+
+### Changes
+- `server/scripts/audit-dry-run.js`: closing message distinguishes `--db` (file modified in place) from the default snapshot mode.
+- `server/partLedger.js`: `rebuildMissingLedgers()` dates baseline rows at the part's `updated_at`, clamped between its last rebuilt job and `now`.
+- `server/tests/part-ledger.test.js`: covers both clamps.
+- `client/src/pages/PartAudit.jsx`: chart time axis ends at the last event for closed parts.
+- `docs/database.md`, `docs/web-app.md`: documented both.
+
+---
+
+## 2026-09-24: part audit page
+
+Phase 3 of 3 of the part audit trail. Clicking a part's progress bar (or the new "Audit ›" label beside its percentage) on the Projects page opens `/parts/:id/audit`. The page shows how the part's printed total was built up: a step chart of the running total against the target, a per-printer breakdown of what each machine contributed and lost, and a filterable timeline of every credit, correction, deduction, and failure with its printer, job number, and G-code file. Failures that never credited (a plate that failed or was stopped before any count was added) are included as dimmed zero-change rows and gray chart markers, so the page shows every failure and not only the ones that took parts away. The Back link returns to the Projects page with the part's project already open.
+
+Read-only, no new dependencies: the chart is hand-drawn SVG, and the layout switches to stacked cards below 600 px. Checked with `npm run build` and screenshots against the demo seed at 1280 px and 390 px (no horizontal page scroll on the phone width), including the hover tooltip and the Back link round trip.
+
+### Changes
+- `client/src/pages/PartAudit.jsx` (new): the audit page.
+- `client/src/App.jsx`: `/parts/:id/audit` route.
+- `client/src/pages/Projects.jsx`: each part's count label and progress bar link to its audit page, with an "Audit ›" affordance; the page opens the project passed as `openProjectId` in router state, so the audit page's Back link returns to it.
+- `docs/web-app.md`: Part Audit Page section, the Projects audit link, key-files table.
+
+---
+
+## 2026-09-24: part audit API
+
+Phase 2 of 3 of the part audit trail: `GET /api/parts/:id/audit` returns everything the audit page needs in one read. That covers the part and project, every ledger entry joined to its job, printer, and G-code, and a per-printer summary (plates credited, parts added and removed, net contribution, failed plates). It also returns a reconciliation flag that turns false if the ledger ever stops adding up to `completed_qty`. It also lists uncredited failures: jobs that started printing and ended failed or cancelled without changing the count, so the page can show the full failure picture and not only the deductions. Read-only; no part-count path touched.
+
+Checked against the demo seed through a running server in `DEMO_MODE`: the Standard Benchy part returned 6 entries, 1 uncredited failure, and a matching reconciliation (47 of 47).
+
+### Changes
+- `server/partLedger.js`: `getPartAudit()` builds the response.
+- `server/routes/parts.js`: `GET /:id/audit`, declared before the other `/:id` routes.
+- `server/tests/part-audit.test.js` (new): 404, entry joins and ordering, uncredited-failure inclusion and exclusion rules, per-printer summary, deleted and renamed printers, deleted G-code, reconciliation.
+- `docs/api.md`: `GET /api/parts/:id/audit` entry; `PUT /api/parts/:id` notes the `manual_edit` ledger row.
+
+---
+
+## 2026-09-24: part quantity ledger (audit trail foundation)
+
+Joel asked for a per-part audit page showing how a part's printed total was built up: which printers and which print jobs added to it, and which failures took away from it. Until now `parts.completed_qty` was a single running number with no record of why it changed, spread across eight separate code paths (the scheduler's automatic FINISHED credit, four set-ready branches, two complete-and-decommission branches, mark-job-failure, and manual edits on the Projects page).
+
+This is phase 1 of 3: the data layer only. Nothing changes for operators yet. Every change to `completed_qty` now goes through one helper, `adjustPartQty()` in the new `server/partLedger.js`, which runs the same UPDATE the old inline SQL did and appends a row to the new append-only `part_qty_ledger` table in the same transaction. Each row records the job, printer (with a name snapshot that survives renames and deletes), G-code, the change actually applied, the running total after it, a source (`print_finished`, `operator_confirm`, `operator_adjust`, `marked_failed`, `manual_edit`), and a readable note such as "Operator confirmed 24 of 25 good (Set Ready)".
+
+Part-count behavior is mechanically preserved: same amounts, same conditions, same zero clamps, same part/project close and reopen logic. The ledger never credits anything on its own; it only records changes made by the existing events, so it cannot introduce a phantom credit and inherits their restart, reconnect, and poll-flap protection. New tests assert that a repeated FINISHED poll, a restart with a printer still latched on FINISHED, and a stale failed job from a previous session each write no ledger row. A new guard test scans the server source and fails if any file other than `partLedger.js` writes `completed_qty` directly; run against the previous code it flags all eight original call sites. The set-ready branches live inside `server/index.js` and are covered by that guard plus the helper tests, not by an end-to-end route test.
+
+Existing installs get a one-time history rebuild on the first start after upgrading: each finished job (including legacy `done` jobs) becomes a `rebuilt_job` row at its finish time, and when those do not add up to the current count (the old schema never stored operator count corrections or manual edits) one clearly labelled `baseline` row covers the difference. The rebuild never changes `completed_qty`. `node server/scripts/audit-dry-run.js` runs it against a snapshot of the live DB taken with SQLite's online backup API, so it can be checked on real farm data before deploying; `--check` is a read-only reconciliation of the live ledger afterwards.
+
+Verified against the demo seed and a real server start in `DEMO_MODE`: 16 job rows and 5 baseline rows rebuilt, zero mismatches, a second start rebuilds nothing. On 2026-09-30 Joel switched the production farm machine to this branch and verified the audit trail there (dry run against a live snapshot, the one-time rebuild on restart, the audit pages, and the `--check` reconciliation) before it was merged.
+
+Found while building this, not fixed here: mark-job-failure deducts the job's full `parts_per_plate` even when the operator already corrected that plate's count. Reproduced on a part at 10 whose last plate held 4: complete-and-decommission with 3 of 4 good takes it to 9, then mark-job-failure on the same job deducts 4 (to 5) instead of the 3 that were actually credited (to 6), leaving the count one part too low. The new ledger shows it directly as `operator_adjust -1` followed by `marked_failed -4`. Left for a separate change because it alters part-count behavior.
+
+### Changes
+- `server/partLedger.js` (new): `part_qty_ledger` schema, `adjustPartQty()`, `deleteForPart()`, and `rebuildMissingLedgers()`.
+- `server/db.js`: creates the ledger table and runs the rebuild for parts with no ledger rows on startup.
+- `server/scheduler.js`: `_handleFinished` credits through `adjustPartQty` (`print_finished`, with a note when recovering a job marked failed after a connection drop this session).
+- `server/index.js`: all three crediting branches of set-ready go through `adjustPartQty` (`operator_adjust` for a corrected count, `operator_confirm` for missed finish, connection-drop recovery, stopped on printer, and stalled upload).
+- `server/routes/printers.js`: complete-and-decommission and mark-job-failure go through `adjustPartQty`.
+- `server/routes/parts.js`: `PUT /api/parts/:id` records a `manual_edit` row only when `completed_qty` actually changes; part delete removes the part's ledger rows.
+- `server/routes/projects.js`: draft project delete removes each part's ledger rows.
+- `server/routes/backup.js`: export includes `part_qty_ledger`; restore clears it, restores backed-up rows, rebuilds parts from older backups, syncs its autoincrement, and reports the row count.
+- `server/seed-demo.js`: clears the ledger so the next start rebuilds it from the seeded jobs.
+- `server/scripts/audit-dry-run.js` (new): snapshot dry run, `--check` reconciliation, `--part` timeline.
+- `server/tests/part-ledger.test.js` (new), `server/tests/part-ledger-guard.test.js` (new); ledger cases added to `scheduler-finished.test.js`, `printers-decommission.test.js`, and `backup-restore.test.js`.
+- `docs/database.md`: `part_qty_ledger` table, sources, invariant, rebuild, and dry-run script. `docs/api.md`: backup export/restore include the ledger. `docs/README.md`: project map.
+
+---
+## 2026-09-01: patched 9 of 11 GitHub-flagged dependency vulnerabilities
+
+GitHub's Dependabot flagged 23 open alerts (7 high, 15 moderate, 1 low) across 9 packages after the previous push. Triaged each one against how this app actually uses the dependency, since severity alone overstates real exposure here: `axios` (used only for the Prusa driver's LAN calls to printers, never for attacker-controlled URLs) and `ip-address` (pulled in transitively by `mqtt`'s SOCKS proxy support, also LAN-only) carry high-severity CVEs (prototype pollution, proxy/SSRF bypass, DoS) that matter far less on a farm where the app never talks to untrusted hosts. `body-parser`, `js-yaml`, `brace-expansion`, `browserslist`, `nanoid`, and `postcss` are all test/build-time-only transitive dependencies (via `express`, `jest`, and `vite`) that never run in the deployed server or client bundle.
+
+`react-router-dom`/`react-router` is the one exception: it is a direct runtime dependency that renders every page of the actual Fleet UI. Two open-redirect and constructor-injection CVEs affect the 6.x line with no 6.x patch; the only real fix is the react-router v7 major upgrade, which `npm audit fix --force` confirmed would install `react-router-dom@7.18.3` as a breaking change. Left unpatched pending a deliberate, tested migration; this app is Vite-rendered client-side only (no SSR), so the SSR-hydration half of that advisory does not apply here regardless.
+
+Ran `npm audit fix` (no `--force`) in both the server and client workspaces. Every other flagged package resolved to a patched version within its existing semver range, so `package.json` did not change in either workspace, only the two lockfiles. Verified with the full server test suite and a client production build; no source code changed.
+
+### Changes
+- `package-lock.json`: `axios` 1.16.0 to 1.20.0, `body-parser` 1.20.5 to 1.20.6 (via `express`), `ip-address` 10.2.0 to 10.7.0 (via `mqtt` to `socks`), `js-yaml` 3.15.0 to 3.15.2 and `brace-expansion` 1.1.15/2.1.1 to 1.1.18/2.1.4 and `browserslist` 4.28.2 to 4.28.8 (all via `jest`), `shell-quote` 1.8.4 to 1.10.0 (via `concurrently`).
+- `client/package-lock.json`: `postcss` 8.5.15 to 8.5.26, `nanoid` 3.3.12 to 3.3.18, `browserslist` 4.28.2 to 4.28.8 (all via `vite`).
+- No fix applied for `react-router`/`react-router-dom`: tracked as a follow-up requiring the v7 migration, not bundled into this pass.
+
+## 2026-09-01: printerIdle bypass let dispatch exceed dispatch_batch_size
+
+Joel batch-confirmed a stack of held printers via Set Ready (N) with `dispatch_batch_size` set to 5, then individually confirmed roughly ten more printers that had shown a false failed-upload hold (the upload attempt was reported failed on our side, but the printer had actually completed the print). Fleet's uploading count briefly showed 7 concurrent uploads against the configured limit of 5.
+
+Root cause: the `printerIdle` listener registered in `JobScheduler.start()` called `_dispatchToPrinter` directly, bypassing the `_isSweeping` gate entirely, and `_handleFinished`'s "no printing job found" fallback did the same. Both were already flagged as a known gap in the 2026-07-12 `dispatch_batch_size` fix ("that is a separate, pre-existing gap, left as a known follow-up"). Any printer that organically transitions into IDLE, or finishes with no tracked job, while a batch sweep is already running (a routine event on a 50+ printer fleet, independent of the operator's own Set Ready clicks) dispatched immediately and concurrently with whatever the sweep was already uploading, instead of deferring to the tail of that sweep. `scheduleForPrinter`, added in the July fix specifically so set-ready and recommission dispatches defer behind an in-progress sweep, was never wired up to these two callers.
+
+Fixed by routing both call sites through `scheduleForPrinter`, the same path already used by set-ready and recommission. `_dispatchToPrinter` itself is unchanged and remains in direct use by tests and as `scheduleForPrinter`'s own single-printer dispatch path when no sweep is running.
+
+Scheduler-only change: no candidate-selection SQL, ceiling math, or `completed_qty` path touched. Covered by new regression tests that drive the real `start()` event wiring against the `_isSweeping` gate; not yet re-validated against a live repeat of Joel's original scenario on the farm.
+
+### Changes
+- `server/scheduler.js`: the `printerIdle` listener (registered in `start()`) and `_handleFinished`'s no-job fallback now call `scheduleForPrinter` instead of `_dispatchToPrinter` directly, so both defer to an in-progress sweep instead of dispatching concurrently with it. Updated the comments on `scheduleForPrinter` and `_dispatchToPrinter` to describe the new routing; generalized `scheduleForPrinter`'s log line, which previously said "set ready during sweep" for every caller.
+- `server/tests/scheduler-sweep.test.js`: new tests drive `scheduler.start()` against a real `EventEmitter` poller and assert a `printerIdle` event mid-sweep is deferred to `_pendingPrinters` instead of triggering a second concurrent reservation.
+- `server/tests/scheduler-finished.test.js`: new test asserts `_handleFinished`'s no-job fallback defers during an in-progress sweep; updated the `makeScheduler` test helper to mock `scheduleForPrinter` instead of `_dispatchToPrinter` (the fallback's new call site).
+- `docs/poller.md`: noted that the `printerIdle` listener routes through `scheduleForPrinter` and defers behind an in-progress batch sweep.
+
+---
+## 2026-07-31: Schedule page, a forward projection of what each printer runs next
+
+The Jobs page only ever answered "what happened". Planning a shift needed the opposite view: when does this printer free up, when does this project finish, and what is the farm going to do overnight. The new Schedule page (nav entry directly under Jobs) draws one column per active printer against an Outlook-style time axis, with each print as a coloured block whose height is its anticipated duration.
+
+It is a projection, not a queue. `server/projection.js` is strictly read-only: no job rows, no dispatch, and `parts.completed_qty` is never touched. It replays the scheduler's own selection rules forward against a simulated clock, and to guarantee it cannot disagree with real dispatch, the eligibility predicate and priority ordering moved into `server/candidate-query.js`, which the scheduler and the projection both build their SQL from. Each keeps its own SELECT list, so the scheduler's query text is unchanged and adding a column for the schedule cannot widen it.
+
+**Two farm-policy rules make the projection realistic** rather than lights-out fiction, since every print finishes held for sign-off: a 15-minute changeover between prints on the same printer (swap the plate, confirm the result), and staffed hours of 06:00 to 22:00 local, where a print finishing after 22:00 waits for 06:00 before its changeover. So a print ending at 21:50 is followed by a start at 22:05, and one ending at 23:10 by a start at 06:15. The overnight gaps are shaded on the page, and the values are reported in the payload's `assumptions` so the UI states them instead of presenting the schedule as fact.
+
+**Busy comes from the jobs table, not `printers.status`.** This was a specific complaint: a printer that was just handed a job keeps showing FINISHED for several seconds, because `printers.status` only updates on the next 15 s poll. A job row is written synchronously at reservation, so the projection reads that instead and a just-dispatched printer is busy immediately. Live `job_time_remaining` is preferred for the print actually running. The inverse case is handled too: a job row still saying `printing` while the printer reports FINISHED/IDLE/STOPPED means the plate is off the nozzle and is waiting on a person, so the block ends now rather than running on to an estimate the farm has already outlived. That check is gated on a 90 s window matching the scheduler's `STALE_JOB_GRACE_MS`, because inside it the same shape is simply a fresh dispatch the poller has not caught up with, and collapsing that block would free the lane and project a phantom second job onto a busy printer. Found by running the projection against seeded demo data, where a held printer's finished print was drawn an hour into the future.
+
+**Ties are broken at random, as asked, but not jitterily.** When several printers come free within 60 s of each other and more than one can take the highest-priority part, the winner is a uniform random pick among them, seeded from the schedule fingerprint. An unchanged farm therefore re-renders an identical schedule instead of shuffling blocks on every poll, and any real change reshuffles the tie.
+
+**Block length needs an estimate, so Add Part grew an optional one.** `parts.print_time_seconds` (an existing column, unused since estimates moved per-G-code) is written again as the part-level fallback, via `print_time` on `POST`/`PUT /api/parts`. Precedence is `gcodes.est_print_secs`, then the part estimate, then two hours flagged `time_unknown` and drawn with a `?` marker, so a default is never mistaken for a measurement.
+
+**Uploads now read the slicer's own numbers.** Rather than relying on the filename convention, `POST /api/gcodes/upload` parses the uploaded file: `Metadata/slice_info.config` in an Orca or Bambu `.3mf` (`prediction` in whole seconds and `weight` in grams, from the plate with `index` 1, which is the plate the Bambu driver prints), or the footer comments in a plain `.gcode` (`; estimated printing time (normal mode) = ...` for PrusaSlicer, `; total estimated time: ...` for Orca/Bambu, `; total filament used [g] = ...` for both). File-derived values override the filename-derived fields the client posts, each field falling back independently. `.bgcode` is deliberately not parsed: Prusa's binary container would need its own block reader plus heatshrink, so the filename value stands. Every field name and unit above was verified against slicer source (OrcaSlicer `bbs_3mf.cpp` / `PartPlate.cpp`, PrusaSlicer `GCodeProcessor.cpp`) and cited in `server/slicer-metadata.js`, not inferred from sample files. Reading `.3mf` entries needed real ZIP extraction, so the central-directory walk added with the unsliced-.3mf check moved into `server/zip-reader.js` and grew local-header seeking plus `zlib.inflateRawSync`; entries are size-capped so a several-hundred-MB plate G-code can never be inflated during an upload.
+
+**Freshness is explicit, which is the other half of the reported complaint.** The schedule is derived state, and the operator needs to tell "current" from "stale". `server/schedule-state.js` hashes the projection's inputs and `GET /api/schedule` returns that fingerprint; the page polls the much cheaper `GET /api/schedule/version` every 5 s and, on a mismatch, shows a "Recalculating schedule" state and refetches instead of leaving old blocks on screen. Editing an estimate on the Projects page also fires a `scheduleDirty` window event so an open Schedule tab reacts immediately. It is a hash of the inputs rather than a counter that mutation sites increment, because a counter needs a bump call at every write that matters and goes silently stale the first time a new write path forgets one; hashing cannot forget. `printers.job_progress` and `job_time_remaining` are excluded on purpose, since every poll rewrites them for every printing printer and including them would pin the UI in a permanent recalculating state, which is the same lie as stale data wearing a spinner. The 15 s full refresh stays, because live progress moves an in-progress block's leading edge without changing the fingerprint.
+
+No change to dispatch behaviour, hold semantics, or any path that credits quantity. Not yet exercised on the production farm: verified by the test suite and by running the server against seeded demo data.
+
+### Changes
+- `server/projection.js` (new): read-only forward projection. Availability from the jobs table, changeover and staffed-hours model, estimate precedence with a flagged two-hour default, per-part ceiling accounting mirroring `_reserveJob`, seeded random tie-break, horizon with `truncated` reporting and `MAX_PROJECTED_BLOCKS`/`MAX_ITERATIONS` rails.
+- `server/candidate-query.js` (new): the dispatch eligibility predicate and priority ordering, shared by the scheduler and the projection; `SCHEDULER_COLUMNS` is byte-identical to the previously inline list.
+- `server/scheduler.js`: `_reserveJob` builds its candidate query from `candidateSql(SCHEDULER_COLUMNS, ...)`; same SQL, same bind order, no behaviour change.
+- `server/schedule-state.js` (new): `fingerprint(db)` over printers, active projects and their parts and G-codes, and in-flight jobs; excludes live poll progress.
+- `server/routes/schedule.js` (new): `GET /api/schedule` (`?horizon_hours=`, 400 outside 1 to 168) and `GET /api/schedule/version`.
+- `server/index.js`: mounts `/api/schedule`.
+- `server/zip-reader.js` (new): central-directory walk (moved from `routes/gcodes.js`), local-header seeking, stored and deflate entry reads via `zlib`, `MAX_ENTRY_BYTES` cap.
+- `server/slicer-metadata.js` (new): `.3mf` `slice_info.config` and `.gcode` comment parsing with source citations; returns null rather than guessing.
+- `server/estimate-input.js` (new): `normalizePrintTime` / `normalizeMaterialGrams`, moved out of `routes/gcodes.js` so the parts routes parse operator-typed estimates identically.
+- `server/routes/gcodes.js`: uses the shared ZIP reader and input parsers; upload reads estimates from the file and prefers them over the posted filename-derived values.
+- `server/routes/parts.js`: optional `print_time` on POST and PUT (present-wins, `""` clears, 400 with a format hint, 400 on zero or less), written to `print_time_seconds`.
+- `client/src/pages/Schedule.jsx` (new): the page itself. Sticky headings and time gutter, server-clock now-line, per-project block colours, clipped-block marker, off-hours shading, unavailable-lane hatching, horizon and zoom controls, recalculating state, unscheduled-demand list.
+- `client/src/scheduleDirty.js` (new): `scheduleDirty` event name and `signalScheduleDirty()`.
+- `client/src/App.jsx`: Schedule nav entry (directly under Jobs) and `/schedule` route.
+- `client/src/pages/Projects.jsx`: Est. print time on the Add Part form and in each part's details panel; inline error for a rejected estimate; fires `signalScheduleDirty()` on estimate saves, part adds, quantity edits, and G-code upload/delete.
+- `server/tests/schedule-projection.test.js` (new, 34 tests): clock model, estimate precedence, block placement, the stale-FINISHED and fresh-dispatch cases, availability states, ceiling and priority, tie-break stability and randomness, horizon truncation, and a read-only assertion.
+- `server/tests/schedule-route.test.js` (new, 24 tests): payload shape, horizon validation, and the fingerprint's must-change / must-not-change contract.
+- `server/tests/slicer-metadata.test.js` (new, 32 tests): ZIP reads including deflate and the size cap, `slice_info.config` plate selection and junk rejection, both G-code comment dialects, and large-file head and tail scanning.
+- `server/tests/gcodes-slicer-estimates.test.js` (new, 6 tests): file-derived estimates win over posted values, per-field fallback, `.bgcode` untouched.
+- `server/tests/parts-print-time.test.js` (new, 13 tests): accepted formats, optionality, clearing, validation, and that a quantity-only edit does not wipe the estimate.
+- `server/tests/helpers/build-zip.js`: optional deflate compression and a `buildSliceInfoConfig` fixture.
+- `server/tests/*.test.js` (23 files): `print_time_seconds` added to the inline `parts` schema, which the real schema has had since 2026-04.
+- `docs/schedule.md` (new), `docs/README.md`, `docs/api.md`, `docs/web-app.md`, `docs/database.md`: documented the page, both endpoints, the estimate fields, the upload parsing, and the freshness model.
+- `CLAUDE.md`: two new sync pairs (the shared candidate query, and the grace window shared with the scheduler).
+
+## 2026-07-30: Projects page only shows Active projects by default
+
+Joel noticed the Projects page listed every project regardless of status, so a farm with a long history of finished and shelved work buried the projects actually in flight. Now only `active` projects show by default; `draft`, `paused`, and `completed` are each hidden behind their own "Show X (count)" checkbox above the list, and a checkbox only appears when at least one project has that status. State persists per browser via `localStorage`, matching the existing "Show decommissioned" pattern on the Printers page. If every project ends up filtered out, an empty-state prompts to check a box instead of showing the misleading first-run "create your first project" message.
+
+No change to which projects the scheduler dispatches to, drag-to-reorder priority, or any endpoint; this is purely a client-side list filter.
+
+### Changes
+- `client/src/pages/Projects.jsx`: added `showDraft`/`showPaused`/`showCompleted` state (persisted to `localStorage`), a checkbox row above the project list, and a `visibleProjects` filter (defaults to `active` only) used in place of the raw `projects` array for the list and its empty state.
+- `docs/web-app.md`: documented the default filter and the checkboxes in the Projects page's List view section.
+
+## 2026-07-30: dashboard's Active Projects panel ignored manual project priority
+
+Joel reordered projects on the Projects page and noticed the Dashboard's Active Projects panel kept showing them in a different order. Root cause: `GET /api/dashboard` queried active projects with `ORDER BY created_at ASC` only. `GET /api/projects` (the Projects page) and the scheduler's dispatch candidate query both order by `priority ASC, created_at ASC` (added 2026-04-07), but the dashboard route predates that feature by one day and was never updated to match, so it always showed projects oldest-first regardless of any manual reordering.
+
+Fixed by adding `priority ASC` to the dashboard's active-projects query, matching the other two. Verified against a running instance: with two active projects where the older one had the lower-priority (higher) number, the dashboard now lists the higher-priority, newer project first, matching the Projects page and what the scheduler actually dispatches next.
+
+### Changes
+- `server/routes/dashboard.js`: `active_projects` query now orders by `priority ASC, created_at ASC` instead of `created_at ASC` alone.
+- `server/tests/dashboard.test.js` (new): covers priority ordering, the `created_at` tiebreaker, and exclusion of non-active projects.
+- `docs/api.md`, `docs/web-app.md`: documented that `active_projects` and the Dashboard's Active Projects panel are ordered by priority, matching the Projects page.
+
+## 2026-07-24: printer edits now reach the driver without a server restart
+
+Reported from a live two-printer Bambu farm. The operator added a P1S with a mistyped access code, then corrected the code on the Settings page, and the printer stayed OFFLINE anyway: the Bambu driver's cached MQTT client kept retrying auth with the original wrong code, because nothing ever told the driver the row had changed. Connection-relevant edits only took effect after a full server restart. The same gap had a second, sneakier symptom on the same farm: a duplicate printer row that was decommissioned (and could have been deleted) left behind a ghost MQTT client that reconnected forever, and since a Bambu printer accepts a single LAN client, the ghost and the real entry kicked each other offline in a loop that looked like a flaky printer.
+
+Persistent-connection drivers (bambu, elegoo-centauri, elegoo-centauri2) keep a module-level Map of `printer.id` to a live client that auto-reconnects with the credentials it was created with. The fix is a `dropConnection` contract: each persistent driver exports its existing internal drop helper, the registry exposes `dropConnection(type, printerId)` (a no-op for stateless drivers and never force-loads a lazy driver), and the printer routes call it whenever `ip`, `api_key`, `serial_number`, or `type` changes on PUT, and on DELETE and all three decommission paths. The next poll recreates the connection from the current row.
+
+Validated on hardware: reproduced the wrong-access-code symptom on a real P1S, applied the fix, and confirmed the corrected code connected on the next poll with no restart.
+
+### Changes
+- `server/drivers/bambu.js`: export `dropConnection` (already implemented, previously unreachable).
+- `server/drivers/elegoo-centauri.js`, `server/drivers/elegoo-centauri2.js`: export their existing `dropConnection` helpers.
+- `server/drivers/index.js`: registry-level `dropConnection(type, printerId)`; tracks loaded drivers so dropping never triggers a lazy require.
+- `server/routes/printers.js`: PUT drops the cached connection when a connection-relevant field changes (api_key compared against the request body, since it is deliberately excluded from event logging); DELETE, `decommission`, `complete-and-decommission`, and `mark-job-failure` always drop it.
+- `server/tests/bambu-driver.test.js`: 3 new tests (client ended, reconnect uses fresh credentials, no-op for unknown id).
+- `server/tests/printers-connection-drop.test.js`: new suite covering every route path that must (and must not) drop, plus the registry helper's no-op guarantees.
+- `docs/driver-authoring.md`: `dropConnection` added to the optional exports contract.
+- `docs/api.md`: connection-drop behavior noted on PUT and DELETE.
+## 2026-07-24: stuck uploading/printing jobs can be force-cancelled from the Jobs page
+
+Reported from a live two-printer Bambu farm. A dispatch uploaded a file and published the print-start command, but the printer (latched on a previous FINISH state) silently never started it. The job row sat in `printing` forever against a machine that was not printing anything. That zombie row blocked part deletion (parts refuse to delete with an active job) and had no exit: the Jobs page cancel action only accepted `queued` jobs, and the only endpoint that could touch an active job, `mark-job-failure`, decommissions the printer as a side effect. The operator's actual fix was hand-editing the database.
+
+`DELETE /api/jobs/:id` now accepts `?force=true` to cancel an `uploading` or `printing` job. The scope is deliberately tiny: the job row becomes `cancelled` with `finished_at` stamped, and nothing else happens. No `completed_qty` credit (an active job has credited nothing yet), no hold release (holds are resolved through Fleet's Set Ready / Bad Print), no printer contact (a physically running print is stopped at the printer or from Fleet). The Jobs page shows a "Force Cancel" button on uploading/printing rows, with a danger confirm that says exactly that. Rows displaying as "Awaiting Sign-off" keep no cancel button: resolving a held printer by cancelling its job would bypass the operator sign-off flow.
+
+One interaction needed guarding: the scheduler marks a job `printing` after its upload settles. If the operator force-cancelled during the transfer (uploads retry for many seconds), that write would have resurrected the cancelled job. Both post-upload writes (normal completion and the checkIfPrinting recovery path) now update only `WHERE status = 'uploading'` and treat zero changed rows as "leave it cancelled".
+
+### Changes
+- `server/routes/jobs.js`: `force` query param on DELETE; `uploading`/`printing` become cancellable with `finished_at` stamped; the 409 for other statuses hints at force; queued path byte-for-byte unchanged.
+- `server/scheduler.js` (`_executeUpload`): both status-to-printing writes guard on `status = 'uploading'` and return null when the job was cancelled mid-upload; the recovery path no longer holds the printer in that case.
+- `client/src/pages/Jobs.jsx`: "Force Cancel" on uploading/printing rows (hidden for Awaiting Sign-off), distinct danger confirm, error toast on failed cancels.
+- `server/tests/jobs-cancel.test.js`: new suite covering both modes, part-count and hold invariants, and 409/404 semantics.
+- `server/tests/scheduler-file.test.js`: 2 new tests proving a mid-upload cancel survives both post-upload write paths.
+- `docs/api.md`, `docs/web-app.md`: endpoint and Jobs page behavior documented.
+## 2026-07-24: unsliced .3mf uploads are rejected at upload time
+
+Three prints in one day "didn't run" on a live two-P1S farm: dispatch uploaded the file and published the print-start command, the printer sat at Ready to Print, and the job hung in `printing` forever. The files turned out to be project .3mfs saved without slicing: no `Metadata/plate_1.gcode` inside, which is the exact archive entry the Bambu driver's `project_file` command points at. The printer accepts the upload, finds no G-code to print, and ignores the command with no error anywhere. Nothing in the farm could tell the operator why.
+
+The upload endpoint now inspects `.3mf` files (a `.3mf` is a ZIP; the route walks the central directory with ~30 lines of buffer parsing, no new dependency, nothing extracted) and rejects with a `400` unless `Metadata/plate_1.gcode` is present. Two distinct messages: a file with no plate G-code at all gets "Slice Plate first, then File > Export > Export plate sliced file", and a file whose only sliced plate is not plate 1 gets told to export just that plate. The Projects upload form already renders upload errors inline, so the operator sees the explanation at the moment of upload instead of a silent zombie job an hour later. Non-`.3mf` uploads (Prusa/Klipper `.gcode`/`.bgcode`) are not inspected.
+
+### Changes
+- `server/routes/gcodes.js`: `listZipEntryNames` (EOCD + central directory walk, ZIP64 detected and treated as unparseable) and `validateSliced3mf`; POST /upload rejects invalid `.3mf` files with an instructive `400` and deletes the file from disk, extension check case-insensitive.
+- `server/tests/gcodes-3mf-validation.test.js`: new suite: sliced accepted, unsliced rejected, wrong-plate rejected, non-ZIP rejected, disk cleanup on rejection, non-.3mf uploads unaffected, case-insensitivity.
+- `server/tests/helpers/build-zip.js`: minimal stored-ZIP builder shared by test suites.
+- `server/tests/gcodes.test.js`: `makeTempGcode` now writes a valid sliced archive for `.3mf` names so the ams_slot tests pass the new validation.
+- `docs/api.md`, `docs/web-app.md`: validation documented on the upload endpoint and the Projects upload form.
+
+## 2026-07-04: fix adding a part to a completed project couldn't be reactivated
+
+Reported: adding a new part to a project that had already completed left the project stuck, clicking Re-activate returned "All parts are at target qty, adjust quantities first" even though the new part clearly had remaining qty (0/1).
+
+Root cause: `POST /api/parts` never checked the parent project's status when inserting a new part, unlike `PUT /api/parts/:id` which already reactivates a completed project when a part transitions from closed back to open. A brand-new part always starts `open` with `completed_qty = 0`, so it never goes through that transition (the project was left `completed` with a genuinely unmet part sitting in it). `POST /api/projects/:id/reactivate` then only checked for *closed* parts with remaining qty, so it saw nothing eligible and reported `nothing_to_reopen`.
+
+Fixed both ends: `POST /api/parts` now reactivates a `completed` parent project the same way the PUT handler does, and `POST /api/projects/:id/reactivate` now also counts already-open parts with remaining qty (not just closed ones) so it can't wrongly report nothing-to-reopen in any similar situation.
+
+**Follow-up (PR review, round 1):** the initial version reactivated the project but never triggered a dispatch sweep. `POST /api/projects/:id/reactivate` calls `scheduler.sweepIdlePrinters()` after changing project status, but `POST /api/parts` didn't, so a printer already idle when the new part was added would sit unused until some later manual dispatch or unrelated status change. `parts.js` now takes an optional `scheduler` argument (same `(db, scheduler = null)` pattern already used by `projects.js`) and calls `sweepIdlePrinters()` right after reactivating. Since `scheduler` is only constructed inside the `app.listen()` callback, `parts.js` is now mounted there too (alongside `projects.js`) instead of at module load time.
+
+**Follow-up (PR review, round 2):** two more sweep gaps in the same family:
+- A brand-new part's sweep from `POST /api/parts` fires before any G-code exists for it. The scheduler's candidate query joins on `gcodes`, so a part with no G-code yet is never actually dispatchable regardless of the sweep. The real trigger point is the G-code upload, not the part creation. `gcodes.js` now also takes an optional `scheduler` argument and sweeps after a successful `POST /upload`, so an idle printer picks up the part as soon as it has a matching G-code rather than waiting for a manual dispatch or later printer status transition. `gcodes.js` is now mounted inside `app.listen()` too.
+- `PUT /api/parts/:id` has its own, older reactivation branch (raising `target_qty` above `completed_qty` flips a `closed` part back to `open`, and reopens a `completed` parent project) that had the exact same sweep gap the first round fixed for `POST /api/parts`. It now calls `scheduler.sweepIdlePrinters()` too.
+
+Verified live against a running instance for all three trigger points: adding a part, uploading its first G-code, and reopening an existing closed part via raised `target_qty`, each produces a fresh `[scheduler] Sweeping N eligible printer(s)...` log line immediately, distinct from the periodic 15s poll-driven sweep.
+
+**Follow-up (PR review, round 3):**
+- The Add Part flow in the client (`addPart()` in `Projects.jsx`) only called `fetchDetail(selectedId)` after `POST /api/parts`, not `fetchProjects()`, unlike every other status-changing action in this file, which refreshes both. Since adding a part can now flip the parent project from `completed` back to `active` server-side, the cached projects list kept showing "Completed" (with the Re-activate action still available) until some unrelated refresh happened. Fixed to refresh both, matching the existing pattern.
+- The `POST /api/parts` wording in `docs/api.md` and the route comment in `parts.js` said the new part gets "picked up" / is "schedulable immediately", true of the *project* reactivation, not the *part*, since (per round 2) the scheduler can't dispatch a part with no G-code yet. Reworded both to say the project reactivates immediately, but the part itself only becomes dispatchable once G-code is uploaded for it. The `PUT /api/parts/:id` reopen-existing-part wording was left as-is: that part necessarily already has G-code from before it was closed, so an immediate sweep genuinely can dispatch it.
+
+**Follow-up (re-audit of the whole flow):** re-traced the client end to end and found the identical list-staleness bug on a second, sibling code path: `saveQtys()` (the Details panel's Have/Need editor, used to raise `target_qty` and reopen a closed part) shares the same `onRefresh` prop as `addPart()`, and that prop only ever called `fetchDetail`, never `fetchProjects`, same gap, just reached via a different UI action. Fixed the shared `onRefresh` to refresh both. Also found `docs/web-app.md`'s Projects page section was stale independent of this PR: it described the header status control as a single "context-sensitive action button" and claimed `completed` has "no button", when it's actually a dropdown (`STATUS_MENU` in `Projects.jsx`) with a `Re-activate` option for `completed`, plus `Delete project`/`Mark complete` options the doc didn't mention at all for the other statuses. Corrected, and expanded the Quantities/Upload G-code/Add Part descriptions to reflect the reactivation and sweep behavior from all three rounds above.
+
+Verified all three trigger points again, this time driven through the actual browser UI rather than the API directly: adding a part, uploading its first G-code, and raising `target_qty` via the Details panel's Save button on a `completed` project. Each correctly reactivated the project, produced a fresh sweep log line, and updated the projects list immediately without a manual reload.
+
+### Changes
+- `server/routes/parts.js`: `POST /` reactivates the parent project if it's `completed` and sweeps; `PUT /:id` now also sweeps when its existing reactivation branch fires; reworded the `POST /` comment for accuracy.
+- `server/routes/gcodes.js`: `POST /upload` sweeps for idle printers after a successful upload, via an optional `scheduler` argument.
+- `server/index.js`: `partsRouter` and `gcodesRouter` moved from module-load-time instantiation to inside the `app.listen()` callback, passed `scheduler` like `projectsRouter` already was.
+- `server/routes/projects.js`: `POST /:id/reactivate` also checks for open parts with `completed_qty < target_qty`.
+- `client/src/pages/Projects.jsx`: `addPart()` refreshes `fetchProjects()` alongside `fetchDetail()`; `PartDetailsPanel`'s shared `onRefresh` prop (used by `saveQtys()`, `saveName()`, `deleteGcode()`) does too.
+- `server/tests/parts-sort.test.js`, `server/tests/projects-status.test.js`: added coverage for the reactivation logic.
+- `server/tests/parts-reactivate-sweep.test.js` (new, extended): covers `sweepIdlePrinters()` for both `POST /` and `PUT /:id` in `parts.js`.
+- `server/tests/gcodes-upload-sweep.test.js` (new): covers `sweepIdlePrinters()` for `POST /api/gcodes/upload`.
+- `docs/server.md`: documented the `(db, scheduler)` factory pattern (now covering `gcodes.js` too), why these routers are mounted inside `app.listen()`, and the module-scoped-router testing gotcha.
+- `docs/api.md`: documented the reactivation/sweep behavior on `POST /api/parts`, `PUT /api/parts/:id`, and `POST /api/gcodes/upload`; corrected the `POST /api/parts` wording in round 3.
+
+---
+
+## 2026-07-12: dispatch_batch_size means concurrent uploads, not printers considered per pass
+
+Joel batch-confirmed a stack of held printers via Fleet's "Set Ready (N)" button with `dispatch_batch_size` set to 5, and instead of 5 uploads running at once he saw 3 or 4. He walked through it precisely: some of the held printers had the wrong material or color loaded for the part they'd match, so the scheduler correctly found "no candidate" for them and moved on without creating a job, exactly as designed. The bug was in what happened next. `_sweepInBatches` chunked the confirmed printers into fixed slices of `dispatch_batch_size` and processed one slice at a time, waiting for the whole slice to settle before moving to the next. If a slice of 5 had only 1 real candidate, only 1 upload ran, and the scheduler moved on to the *next fixed slice of 5* instead of reaching further into the queue to make up the difference. Joel's framing was the fix: "if I have five set as my limit, then five should be uploading at once, not five being contacted at once with one of the five being able to print."
+
+Fixed by turning the fixed-size chunk into a fill-to-target wave: the scheduler now keeps drawing printers from the confirmed queue, cheaply skipping any with no dispatchable candidate, until it has actually reserved `dispatch_batch_size` real jobs or the queue runs out. Only once a wave has real work does it wait for that work to settle before starting the next wave. This required splitting the previously-monolithic `_dispatchToPrinter` along its existing sync/async boundary: the entire candidate search, including the per-part ceiling check, was already synchronous (better-sqlite3, no `await`), which is what made the old ceiling check race-safe across concurrent dispatches in the first place. The new `_reserveJob` (sync: find and lock a candidate) and `_executeUpload` (async: the actual network upload) split preserves that same guarantee: a wave can now try many more printers than `dispatch_batch_size` while filling one wave, and every reservation still completes fully before the next one begins, so the ceiling check can't be raced by drawing deeper into the queue.
+
+Scope: this fixes the manual batch-confirm path (Set Ready (N), project activation, recommission), everything that funnels through `_sweepInBatches`. The `printerIdle` listener's direct, unbatched dispatch for a printer that organically goes idle mid-print-run was already outside `dispatch_batch_size`'s reach before this change and still is; it dispatches one printer at a time regardless of the setting. That is a separate, pre-existing gap, left as a known follow-up.
+
+Server-side scheduling logic only; no driver code touched, no change to candidate-selection SQL or the ceiling math itself, no `completed_qty` path touched. Covered by mocked concurrency tests plus one test that exercises the ceiling check against real dispatch SQL through the new wave loop. Joel replicated the original scenario on the real farm after deploying and confirmed the dispatcher now hits the configured concurrency correctly.
+
+### Changes
+- `server/scheduler.js`: split `_dispatchToPrinter` into synchronous `_reserveJob` (candidate search, ceiling check, file check, job-row INSERT as the dispatch lock) and async `_executeUpload` (retry loop, upload, status transition); `_dispatchToPrinter` is now a thin wrapper kept for the two other callers (`printerIdle` listener, `_handleFinished`'s fallback). Rewrote `_sweepInBatches` as a fill-to-target wave loop that keeps drawing from the queue until `dispatch_batch_size` printers have a reservation or the queue is empty, instead of processing fixed-size slices.
+- `server/index.js`: updated the `set-ready-batch` route's comment and log line, which still described the old fixed-chunk semantics.
+- `docs/api.md`: reworded the `dispatch_batch_size` settings-table row to describe it as a concurrency target.
+- `client/src/pages/Settings.jsx`: reworded the Dispatch Settings help text and the batch-size field label to match.
+- `server/tests/scheduler-sweep.test.js`: migrated every test's mock seam from `_dispatchToPrinter` to `_reserveJob`/`_executeUpload`; added a fill-to-target concurrency harness (sparse/ample/dense candidate scenarios, proving peak concurrency actually reaches `dispatch_batch_size` when real work exists anywhere in the queue and never exceeds it) and one test exercising the ceiling check through the real wave loop against real dispatch SQL, reproducing Joel's exact scenario (a no-candidate printer ahead of two real candidates competing for a part with room for only two).
+
+## 2026-07-11: persisted group registry, plus project-level group targeting
+
+Joel found that printer groups could silently vanish: he set a G-code's `allowed_groups` to a group, then reassigned every printer in that group elsewhere. Every "list of known groups" in the app derived live from `SELECT DISTINCT group_name FROM printers`, so the group disappeared from the G-code editor's picker the moment no printer carried it anymore, showing nothing selected. The restriction wasn't actually gone though: the scheduler's `json_each(gcodes.allowed_groups)` check still enforced the old name, so the G-code silently became permanently undispatchable, not unrestricted as it appeared.
+
+Fixed by promoting groups to a persisted registry (`printer_groups`), independent of which printers currently carry a given name, mirroring the existing `printer_models` table. Groups auto-register the moment a name is typed on a printer (create, update, bulk-edit, or CSV import), so there's no added setup friction, and every picker now reads from the registry instead of deriving live from the printers table. A group can still be deleted for cleanup, but only once nothing (an active printer, a G-code, or a project) references it anymore.
+
+While in there, added the capability Joel wanted alongside the fix: a project-level `allowed_groups` default that cascades to every G-code in the project without its own override, mirroring the existing `required_material`/`required_color` project-to-gcode cascade exactly (`COALESCE(gcodes.X, projects.X)` in the scheduler's dispatch query and the `dispatch-status` diagnostic).
+
+Neither change touches `completed_qty`, and neither implements multi-group printers (still one `group_name` per printer, per the earlier decision against that feature).
+
+### Changes
+- `server/db.js`: new `printer_groups` table (`name TEXT PRIMARY KEY, created_at`); new `projects.allowed_groups` column; a startup seed migration that backfills the registry from every group name currently referenced anywhere (`printers.group_name`, and every name inside any `gcodes`/`projects` `allowed_groups` JSON array), so an existing install recovers an orphaned-but-referenced group on upgrade.
+- `server/routes/groups.js`: new file, `GET`/`POST`/`DELETE /api/groups`. Delete is blocked (`409`) while an active printer, a G-code's `allowed_groups`, or a project's `allowed_groups` still references the name.
+- `server/routes/printers.js`: removed `GET /groups` (replaced by `GET /api/groups`); `POST /`, `PUT /:id`, and CSV import now silently register a new `group_name` into `printer_groups`. Each auto-register call is wrapped in its own try/catch so a failure there can never turn an already-committed printer write into a reported error; verified by forcing the insert to fail (a `printer_groups` trigger raising `ABORT`) and confirming the printer create still returns `201` with the row actually persisted.
+- `server/scheduler.js`: dispatch-candidate group clause changed to `COALESCE(gcodes.allowed_groups, projects.allowed_groups)`, matching the material/color pattern.
+- `server/routes/parts.js`: `dispatch-status` diagnostic mirrors the same cascade (`gc.allowed_groups || project_allowed_groups`).
+- `server/routes/projects.js`: new `PUT /api/projects/:id/groups`, mirroring the existing `PUT /api/projects/:id/filament`.
+- `client/src/pages/Projects.jsx`: G-code and new project-level group pickers now read `GET /api/groups` (model-independent) instead of the removed per-model `GET /api/printers/groups`; added the project-level group defaults block and a "inherits project: X" empty-state hint on the per-gcode picker.
+- `client/src/pages/Settings.jsx`: new Groups management section (list, add, delete with in-use error); Add Printer form's Group field is now a registry-backed `<datalist>`.
+- `client/src/pages/Printers.jsx`, `client/src/pages/PrinterDetail.jsx`: Group fields' `<datalist>` autocomplete now sourced from the registry instead of derived from currently-loaded printers.
+- `server/routes/backup.js`: `printer_groups` added to export/restore, following the `printer_models` pattern exactly (no FK, absent from the `sqlite_sequence` resync list).
+- New `server/tests/groups.test.js`, `server/tests/dispatch-status.test.js`, `server/tests/projects-groups.test.js`; extended `server/tests/printers-filaments.test.js`, `server/tests/backup-restore.test.js`, `server/tests/scheduler-targeting.test.js` with the registry and cascade behavior.
+- `docs/database.md`, `docs/api.md`, `docs/web-app.md`: documented `printer_groups`, the new endpoints, and the targeting cascade (which also closed a pre-existing gap: `gcodes.allowed_groups`/`required_material`/`required_color` were live but undocumented before this).
+
+Server-side and display logic only, no driver code touched; nothing here requires hardware validation beyond the existing dispatch-eligibility test coverage.
+
+## 2026-07-07 — Dockerized development workflow (`dev` profile)
+
+Following up on issue #15 (developer couldn't get a containerized dev environment running: `ERROR: client/dist/index.html not found` when trying to run the server for local dev) and the maintainer's own admission there that the `Dockerfile` "was just focused on production... I've been lazy to put together a development target" — added a Docker-based alternative to the native `npm run dev` workflow. Purely additive: the native workflow in the README/Installation Guide is unchanged, and the production `docker compose up` path is unchanged (still builds the same `runtime` target it always has, now pinned explicitly).
+
+Two design questions raised in the issue thread were resolved as follows:
+- **Profiles vs. separate compose files** — one `docker-compose.yml`, not a second file: added `print-farm-manager-dev` behind Compose's `profiles: ["dev"]` so a bare `docker compose up` never starts it.
+- **A `dev` Dockerfile stage**, not a second Dockerfile — split the existing `server-deps` stage into `deps` (full `npm ci`, unpruned) and `server-deps` (extends `deps`, adds the prune step — used by `runtime` exactly as before), then added a `dev` stage extending `deps` so it reuses the apt-get/native-toolchain layer instead of repeating it.
+
+Three problems surfaced only by actually running the containers end-to-end (not just building them), all fixed before landing:
+- `server/index.js`'s `client/dist/index.html` existence check isn't scoped to `NODE_ENV`, so a fresh clone with no prior `npm run build` crashes the server side of `npm run dev` inside the container exactly as it does natively (the root cause behind issue #15). Rather than touch that check — which would step on the separate fix already being proposed against that issue — the `dev` stage's `CMD` now builds the client once on first start if `client/dist/index.html` is missing, then runs `npm run dev` as normal. Verified: a container started with `client/dist` absent auto-builds once, then serves normally; a subsequent restart with `client/dist` present (persisted via the bind mount) skips straight to `npm run dev`.
+- Vite's dev server binds `127.0.0.1` by default, which is unreachable through Docker's port publishing — `:5173` would appear to be running (in logs) but never actually answer from the host. Fixed via a `VITE_DOCKER_HOST` env var read only by `client/vite.config.js` and set only by the `dev` compose service, so native `npm run dev` keeps its existing localhost-only behavior. Verified via `curl` against both `:3000` (API) and `:5173` (Vite, including the `/api` proxy through it).
+- `docker compose --profile dev up` (no service name) starts the `dev`-profiled service *alongside* the default `print-farm-manager` service rather than instead of it — Compose profiles are additive, not exclusive — and both publish host port 3000, so the second one to bind fails with "address already in use." Fixed by documenting (and testing) the service-name form instead: `docker compose up --build print-farm-manager-dev`. Naming a service explicitly starts only that service and its dependencies, bypassing both the profile gate and the "also start every default service" behavior a bare `up` has — verified in both directions: the named-service form starts only `print-farm-manager-dev` (production untouched), and a plain `docker compose up` starts only `print-farm-manager` (dev untouched).
+
+Also verified: hot reload actually round-trips through the bind mount (`docker compose up --build print-farm-manager-dev` running, edited `client/src/App.jsx` on the host, saw `[vite] (client) hmr update /src/App.jsx` in the container's logs), and `docker compose exec print-farm-manager-dev npm test` runs the full suite inside the container — a side benefit, since the `dev` stage carries the same devDependencies and native build tools this project's own `CONTRIBUTING.md` already recommends running tests under (Node 22, not whatever the host has).
+
+### Changes
+- `Dockerfile`: split `server-deps` into `deps` (unpruned, shared) + `server-deps` (pruned, used by `runtime`, behavior unchanged); added a `dev` stage (`deps` + `client/node_modules`) whose `CMD` builds `client/dist` on first run if missing (`&&`, not `;` — a failed build stops the container instead of falling through), then runs `npm run dev`.
+- `docker-compose.yml`: pinned the existing `print-farm-manager` service to `target: runtime` explicitly (previously implicit as "last stage" — no longer true now that `dev` is defined after it); added `print-farm-manager-dev` behind `profiles: ["dev"]`, bind-mounting the repo with `node_modules`/`client/node_modules` shadowed by anonymous volumes (avoids bind-mounting a host `node_modules` built for the wrong platform/ABI — see `better-sqlite3` note in `CONTRIBUTING.md`), publishing `3000`+`5173`, and using separate `farm-data-dev`/`farm-gcode-dev` named volumes so dev data can't collide with a production instance on the same host.
+- `client/vite.config.js`: `server.host` now reads `VITE_DOCKER_HOST` (set only in the `dev` compose service) to bind `0.0.0.0` instead of the default localhost-only, so `:5173` is reachable from the host through Docker's port mapping.
+- `.github/workflows/docker-publish.yml`: both `docker/build-push-action` calls (`build` and `pr_test_build` jobs) now pass `target: runtime` explicitly — same "last stage" default that `docker-compose.yml` needed pinning against also applied here, and without it either job would have published/validated the `dev` stage instead of production once it was added after `runtime`.
+- `README.md`: added a "Prefer Docker instead of a local Node.js install?" subsection under Quick Start (Development), alongside (not replacing) the native steps; documented running the test suite via `docker compose exec print-farm-manager-dev npm test`.
+- `CONTRIBUTING.md`: same Docker cross-reference and test-running note added to "Getting Set Up", which had its own independent copy of the native setup steps this PR hadn't touched yet.
+- `docs/installation.md`, `docs/README.md`: cross-referenced the new `dev` service from the existing dev-mode note, the top-level Quick Start, and the file-structure index.
+## 2026-07-11: fix cross-page status disagreement after a missed-finish hold
+
+Reported by Joel: after aborting a print, Fleet showed the printer as held/awaiting confirmation ("Idle" badge, green Set Ready/Bad Print box), Dashboard rendered it green as if FINISHED, and the Jobs page still said "Printing" for the same job. Root cause: when a printer goes `PRINTING` -> `IDLE` directly between two polls (no observable `FINISHED`/`STOPPED` tick), `poller.js` correctly holds the printer, but `scheduler.js`'s `statusChange` listener has no case for `newStatus === 'IDLE'` (unlike the `STOPPED` case, which cancels the job), so the job row is never resolved and stays at `status = 'printing'` until the operator uses Set Ready or Bad Print. The Jobs page reads `jobs.status` with no visibility into printer hold state, so it kept reporting the stale value as truth. This never affected `completed_qty`: Set Ready and Bad Print already resolve the job correctly once used.
+
+Separately found and fixed while investigating: the "awaiting sign-off" derived-status check (`is_held === 1` AND status `FINISHED`/`IDLE`) is a documented sync pair across Fleet.jsx, Dashboard.jsx, and Printers.jsx. Fleet.jsx already included `STOPPED` in that check (with a comment explaining why); Dashboard.jsx, Printers.jsx, and the server-side `/api/dashboard` stat had drifted and did not, so a held `STOPPED` printer would show the confirmation UI on Fleet but not be counted as "awaiting" on Dashboard or Printers.
+
+### Changes
+- `server/routes/jobs.js`: `GET /api/jobs` and `GET /api/jobs/:id` now join `printers.is_held AS printer_is_held` and `printers.status AS printer_status`. Display-only additions; `jobs.status` itself is unchanged.
+- `client/src/pages/Jobs.jsx`: added a `displayJobStatus()` helper: a `printing` job whose printer is already held and not actually `PRINTING` renders as "Awaiting Sign-off" (green) instead of "Printing" (blue). Never writes back to `jobs.status`.
+- `client/src/pages/Dashboard.jsx`, `client/src/pages/Printers.jsx`, `server/routes/dashboard.js`: added `STOPPED` to the "awaiting sign-off" condition, matching Fleet.jsx.
+- `server/tests/jobs-route.test.js`: new file; asserts `printer_is_held`/`printer_status` are present and correctly flip a `printing` job into the awaiting-confirmation shape after a missed-finish hold.
+- `docs/api.md`, `docs/web-app.md`, `docs/poller.md`: documented the missed-finish hold path, the new joined fields, and the display-only "Awaiting Sign-off" badge.
+
+Client-side change only touches display logic; not hardware-dependent, no validation-on-hardware claim applicable.
+
+---
+
+## 2026-07-06: rewrite CLAUDE.md as an operating manual; add Claude Code project skills
+
+CLAUDE.md still described the Phase 1 scaffold ("no migration system", "do not implement Phase 2+ features"), which stopped being true over a year of shipped phases ago. Rewritten as a full operating manual so agent-assisted work (Joel's or a contributor's) follows the house process without rediscovering it: server, driver, and client conventions as exact idioms, a sync-pairs table of code that must change together, named failure modes with the rule that prevents each, per-deliverable quality checklists, and escalation rules for ambiguous cases. Also adds three project skills under `.claude/skills/`, which is now tracked (personal `.claude` settings remain ignored).
+
+### Changes
+- `CLAUDE.md`: full rewrite.
+- `.claude/skills/ship/SKILL.md`: finishing pass for any change (tests, sync pairs, docs, changelog entry, dash check, commit style).
+- `.claude/skills/add-connector/SKILL.md`: end-to-end printer driver scaffold: contract, six registration touchpoints, mocked test minimums, honest hardware-validation reporting.
+- `.claude/skills/pr-review/SKILL.md`: community PR review process (adjacent-code audit, part-count scrutiny, driver contract checks, severity-tagged findings).
+- `.gitignore`: `.claude/` narrowed to `.claude/*` with `!.claude/skills/` so skills ship with the repo.
+
+---
+
+## 2026-07-06 - update.bat: discard package-lock.json drift before pulling
+
+`update.bat` runs `npm install`, which rewrites `package-lock.json` when the farm machine's npm version differs from the one that generated the lockfile. That local drift blocked `git pull` ("Your local changes ... would be overwritten by merge") the first time the lockfile changed upstream (the 2026-07-03 js-yaml bump). Hit on a real farm machine 2026-07-06.
+
+### Changes
+- `update.bat`: step 1 now runs `git checkout -- package-lock.json client/package-lock.json` before `git pull`. The farm checkout is a deploy target with no intentional local changes, so discarding lockfile drift is always safe there.
+- `docs/installation.md`: documented the discard step and the manual `git restore package-lock.json` recovery for older copies of the script.
+
+---
+
 ## 2026-07-04 — Farm Backup: fix missing printer models, filament library, and settings
 
 `GET /api/backup` never included `printer_models`, `filament_types`, `filament_colors`, or `settings` — only `printers`, `projects`, `parts`, `gcodes`, `jobs`, and `printer_events`. Restoring a backup brought printers back with a `model` referencing a `printer_models` row that no longer existed, so those printers couldn't be edited or matched by new Add Printer submissions until the operator manually re-added every model (and re-entered the farm's filament library and farm name/dispatch batch size) by hand.

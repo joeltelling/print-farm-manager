@@ -2,8 +2,10 @@ const EventEmitter = require('events');
 const fs = require('fs');
 const path = require('path');
 const { getDriver } = require('./drivers');
+const { candidateSql, SCHEDULER_COLUMNS } = require('./candidate-query');
 const notifications = require('./notifications');
 const events = require('./events');
+const partLedger = require('./partLedger');
 
 const GCODE_DIR = path.join(__dirname, 'gcode');
 
@@ -33,10 +35,12 @@ class JobScheduler extends EventEmitter {
     this.startedAt = Date.now();
     console.log('[scheduler] Starting job scheduler');
 
+    // Routed through scheduleForPrinter (not _dispatchToPrinter directly) so a
+    // printer that organically goes idle while a batch sweep is already running
+    // gets deferred to the tail of that sweep instead of dispatching concurrently
+    // with it and pushing peak concurrency past dispatch_batch_size.
     this.poller.on('printerIdle', ({ printer }) => {
-      this._dispatchToPrinter(printer).catch((err) =>
-        console.error(`[scheduler] Unhandled error dispatching to ${printer.name}:`, err)
-      );
+      this.scheduleForPrinter(printer);
     });
 
     this.poller.on('statusChange', ({ printer, newStatus }) => {
@@ -58,8 +62,11 @@ class JobScheduler extends EventEmitter {
     });
   }
 
-  // Sweep all currently idle non-held active printers, dispatching in batches of 10.
-  // Each batch waits for all jobs to reach printing (or terminal) before the next batch fires.
+  // Sweep all currently idle non-held active printers. Dispatches in waves that keep
+  // drawing from the ready queue until dispatch_batch_size printers actually have a
+  // job reserved (or the queue runs out): see _sweepInBatches. A printer with no
+  // dispatchable candidate right now doesn't count against the target; the wave
+  // reaches past it to find enough real work to hit the configured concurrency.
   // Called when a project is activated or the server starts.
   sweepIdlePrinters() {
     // Include FINISHED printers with is_held = 0 — this state means the operator
@@ -102,31 +109,58 @@ class JobScheduler extends EventEmitter {
         const setting = this.db.prepare("SELECT value FROM settings WHERE key = 'dispatch_batch_size'").get();
         const batchSize = setting ? Math.max(1, parseInt(setting.value, 10) || 10) : 10;
 
-        for (let i = 0; i < toDispatch.length; i += batchSize) {
-          const batch = toDispatch.slice(i, i + batchSize);
-          console.log(`[scheduler] Dispatching batch ${Math.floor(i / batchSize) + 1} — ${batch.length} printer(s)`);
-
-          // Fire all dispatches in this batch concurrently, collect job IDs
-          const jobIds = (await Promise.all(
-            batch.map(printer =>
-              this._dispatchToPrinter(printer).catch(err => {
+        // Keep drawing from the queue, cheaply skipping any printer with no
+        // dispatchable candidate right now, until batchSize printers actually
+        // have a job reserved, or the queue runs out. _reserveJob is fully
+        // synchronous, so this scan never yields control mid-way: no new
+        // interleaving risk for the per-part ceiling check, which already
+        // relies on that same synchronous-reservation guarantee.
+        const activeJobIds = [];
+        const uploadPromises = [];
+        let consideredCount = 0;
+        while (activeJobIds.length < batchSize && toDispatch.length > 0) {
+          const printer = toDispatch.shift();
+          consideredCount++;
+          let reservation;
+          try {
+            reservation = this._reserveJob(printer);
+          } catch (err) {
+            console.error(`[scheduler] Reservation error for ${printer.name}:`, err);
+            reservation = null;
+          }
+          if (reservation) {
+            activeJobIds.push(reservation.jobId);
+            uploadPromises.push(
+              this._executeUpload(printer, reservation).catch(err => {
                 console.error(`[scheduler] Sweep dispatch error for ${printer.name}:`, err);
                 return null;
               })
-            )
-          )).filter(id => id != null);
-
-          if (jobIds.length > 0) {
-            await this._waitForBatch(jobIds);
+            );
           }
-
-          console.log(`[scheduler] Batch ${Math.floor(i / batchSize) + 1} complete — proceeding to next`);
         }
 
-        // Pick up any printers that were deferred while we were sweeping
-        toDispatch = this._pendingPrinters.splice(0);
-        if (toDispatch.length > 0) {
-          console.log(`[scheduler] Processing ${toDispatch.length} deferred printer(s)`);
+        if (activeJobIds.length > 0) {
+          console.log(`[scheduler] Wave: ${activeJobIds.length}/${batchSize} printer(s) actually dispatching (considered ${consideredCount})`);
+          await this._waitForBatch(activeJobIds);
+        } else if (consideredCount > 0) {
+          console.log(`[scheduler] Wave: none of ${consideredCount} considered printer(s) had a dispatchable candidate`);
+        }
+
+        // Make sure every upload this wave started has settled before starting
+        // the next wave, even if _waitForBatch's own poll already returned:
+        // this just guards against leaving a promise dangling.
+        await Promise.all(uploadPromises);
+
+        // Append, don't replace: toDispatch may still hold printers left over
+        // from this pass that didn't fit because the wave already hit
+        // batchSize. Unlike the old fixed-chunk loop (which always drained
+        // toDispatch fully before reaching this line), this wave can stop
+        // early, so reassigning here would silently drop and starve those
+        // leftover printers.
+        const deferredCount = this._pendingPrinters.length;
+        toDispatch.push(...this._pendingPrinters.splice(0));
+        if (deferredCount > 0) {
+          console.log(`[scheduler] Picked up ${deferredCount} deferred printer(s)`);
         }
       }
     } finally {
@@ -135,13 +169,15 @@ class JobScheduler extends EventEmitter {
   }
 
   // Dispatch a single printer, respecting any in-progress sweep.
-  // Use this instead of _dispatchToPrinter directly for set-ready and recommission paths,
-  // so that a printer set ready mid-sweep is added to the end of the current batch sequence
-  // rather than firing concurrently with it.
+  // Every production dispatch path funnels through here instead of calling
+  // _dispatchToPrinter directly (set-ready, recommission, the printerIdle listener,
+  // and _handleFinished's no-job fallback), so a printer that becomes dispatchable
+  // mid-sweep is deferred to the end of the current batch sequence instead of firing
+  // concurrently with it and exceeding dispatch_batch_size.
   scheduleForPrinter(printer) {
     if (this._isSweeping) {
       this._pendingPrinters.push(printer);
-      console.log(`[scheduler] ${printer.name} set ready during sweep — deferred to end of sweep`);
+      console.log(`[scheduler] ${printer.name} became dispatchable during a sweep, deferred to end of sweep`);
       return;
     }
     this._sweepInBatches([printer]).catch(err =>
@@ -184,7 +220,20 @@ class JobScheduler extends EventEmitter {
 
   // ─── Dispatch ───────────────────────────────────────────────────────────────
 
-  async _dispatchToPrinter(printer) {
+  // Find a dispatchable candidate for this printer and reserve it, synchronously.
+  // Everything here (the held/active-job/upload-lock guards, driver resolution,
+  // candidate selection, the per-part ceiling check, and the file-existence check)
+  // is synchronous (better-sqlite3, fs.existsSync, a synchronous driver-registry
+  // lookup): no network I/O, no await. That is what makes the ceiling check safe to
+  // call for many printers back to back in a tight loop (see _sweepInBatches's wave
+  // loop): each reservation, including its job INSERT, fully completes before the
+  // next one begins, so a concurrent reservation for the same part always sees this
+  // one's already-committed probe when it sums in-progress quantity.
+  //
+  // Returns null if nothing was reserved (nothing to wait on, nothing to upload).
+  // Returns { jobId, candidate, driver, gcodeFullPath } if a job was created as
+  // 'uploading': that INSERT is the dispatch lock; _executeUpload takes it from here.
+  _reserveJob(printer) {
     // Re-read is_held and status from DB — the printer object passed in may be stale
     const fresh = this.db.prepare('SELECT is_held, status FROM printers WHERE id = ?').get(printer.id);
     if (!fresh || fresh.is_held) {
@@ -265,36 +314,10 @@ class JobScheduler extends EventEmitter {
     let gcodeFullPath = null;
 
     while (true) {
-      const excludeClause = skippedPartIds.length > 0
-        ? `AND parts.id NOT IN (${skippedPartIds.map(() => '?').join(',')})`
-        : '';
-
-      candidate = this.db.prepare(`
-        SELECT
-          parts.id          AS part_id,
-          parts.target_qty,
-          parts.completed_qty,
-          parts.project_id,
-          gcodes.id         AS gcode_id,
-          gcodes.filename,
-          gcodes.filepath,
-          gcodes.parts_per_plate,
-          gcodes.ams_slot
-        FROM parts
-        JOIN gcodes   ON gcodes.part_id    = parts.id
-        JOIN projects ON projects.id       = parts.project_id
-        WHERE parts.status    = 'open'
-          AND projects.status = 'active'
-          AND gcodes.printer_model = ?
-          AND (gcodes.allowed_groups IS NULL OR EXISTS (
-            SELECT 1 FROM json_each(gcodes.allowed_groups) WHERE value = ?
-          ))
-          AND (COALESCE(gcodes.required_material, projects.required_material) IS NULL OR COALESCE(gcodes.required_material, projects.required_material) = ?)
-          AND (COALESCE(gcodes.required_color, projects.required_color) IS NULL OR COALESCE(gcodes.required_color, projects.required_color) = ?)
-          ${excludeClause}
-        ORDER BY projects.priority ASC, projects.created_at ASC, parts.sort_order ASC, parts.created_at ASC
-        LIMIT 1
-      `).get(printer.model, printer.group_name, printer.loaded_material, printer.loaded_color, ...skippedPartIds);
+      // Eligibility rules and priority ordering live in server/candidate-query.js so the
+      // schedule projection asks the identical question without a second copy to drift.
+      candidate = this.db.prepare(candidateSql(SCHEDULER_COLUMNS, skippedPartIds.length))
+        .get(printer.model, printer.group_name, printer.loaded_material, printer.loaded_color, ...skippedPartIds);
 
       if (!candidate) {
         console.log(`[scheduler] No candidate found for ${printer.name} (model: ${printer.model}) — no open parts with matching G-code in an active project`);
@@ -357,6 +380,14 @@ class JobScheduler extends EventEmitter {
       break;
     }
 
+    return { jobId, candidate, driver, gcodeFullPath };
+  }
+
+  // Perform the actual upload for an already-reserved job (see _reserveJob). This is
+  // the only async part of dispatch: real network I/O to the printer.
+  async _executeUpload(printer, reservation) {
+    const { jobId, candidate, driver, gcodeFullPath } = reservation;
+
     // Upload with retries. A transient network timeout (common when many printers
     // start simultaneously) will self-heal. Only after all attempts are exhausted
     // does the printer get held for operator attention.
@@ -398,7 +429,16 @@ class JobScheduler extends EventEmitter {
       // the upload as a success so the job is tracked correctly.
       const isActuallyPrinting = await driver.checkIfPrinting(printer);
       if (isActuallyPrinting) {
-        this.db.prepare(`UPDATE jobs SET status = 'printing', started_at = ? WHERE id = ?`).run(Date.now(), jobId);
+        // Guard on 'uploading': the operator may have force-cancelled this job while
+        // the upload retried. A cancelled job must stay cancelled, not come back as
+        // 'printing' from a stale in-flight dispatch.
+        const recovered = this.db.prepare(
+          `UPDATE jobs SET status = 'printing', started_at = ? WHERE id = ? AND status = 'uploading'`
+        ).run(Date.now(), jobId);
+        if (recovered.changes === 0) {
+          console.log(`[scheduler] ${printer.name} job ${jobId} was cancelled during upload, leaving it cancelled`);
+          return null;
+        }
         console.log(`[scheduler] ${printer.name} upload appeared to fail but printer is printing — job ${jobId} recovered`);
         return jobId;
       }
@@ -416,12 +456,30 @@ class JobScheduler extends EventEmitter {
       return null;
     }
 
-    this.db.prepare(`
-      UPDATE jobs SET status = 'printing', started_at = ? WHERE id = ?
+    // Same guard as the recovery path above: if the operator force-cancelled the
+    // job while the file was transferring, do not resurrect it to 'printing'.
+    const started = this.db.prepare(`
+      UPDATE jobs SET status = 'printing', started_at = ? WHERE id = ? AND status = 'uploading'
     `).run(Date.now(), jobId);
+    if (started.changes === 0) {
+      console.log(`[scheduler] ${printer.name} job ${jobId} was cancelled during upload, leaving it cancelled`);
+      return null;
+    }
 
     console.log(`[scheduler] ${printer.name} ← ${candidate.filename}`);
     return jobId;
+  }
+
+  // Reserve-then-upload for a single printer: combines _reserveJob and _executeUpload
+  // for a single dispatch attempt outside the wave-fill loop. Production dispatch
+  // paths call scheduleForPrinter instead, which routes through here only when no
+  // sweep is in progress: that is what keeps a printer dispatched this way from
+  // stacking on top of an in-progress batch sweep beyond dispatch_batch_size. Kept
+  // as its own method (rather than inlined) because tests exercise it directly.
+  async _dispatchToPrinter(printer) {
+    const reservation = this._reserveJob(printer);
+    if (!reservation) return null;
+    return this._executeUpload(printer, reservation);
   }
 
   // ─── Finished handling ───────────────────────────────────────────────────────
@@ -462,8 +520,10 @@ class JobScheduler extends EventEmitter {
 
     if (!job) {
       console.warn(`[scheduler] FINISHED on ${printer.name} but no printing job found — may be outside system`);
-      // Still try to dispatch the next job
-      this._dispatchToPrinter(printer).catch(() => {});
+      // Still try to dispatch the next job. Routed through scheduleForPrinter, not
+      // _dispatchToPrinter directly, so this defers to the tail of an in-progress
+      // sweep instead of dispatching concurrently with it.
+      this.scheduleForPrinter(printer);
       return;
     }
 
@@ -473,12 +533,18 @@ class JobScheduler extends EventEmitter {
     this.db.prepare(`UPDATE jobs SET status = 'finished', finished_at = ? WHERE id = ?`)
       .run(now, job.id);
 
-    // Increment completed_qty
-    this.db.prepare(`
-      UPDATE parts SET completed_qty = completed_qty + ?, updated_at = ? WHERE id = ?
-    `).run(job.parts_per_plate, now, job.part_id);
-
-    const part = this.db.prepare('SELECT * FROM parts WHERE id = ?').get(job.part_id);
+    // Increment completed_qty (and record it in the part ledger)
+    const part = partLedger.adjustPartQty(this.db, {
+      partId: job.part_id,
+      delta: job.parts_per_plate,
+      source: partLedger.SOURCES.PRINT_FINISHED,
+      job,
+      printer,
+      note: job.status === 'failed'
+        ? 'Printer reported FINISHED after a connection drop this session'
+        : null,
+      now,
+    });
 
     console.log(`[scheduler] ${printer.name} finished — Part "${part.name}" ${part.completed_qty}/${part.target_qty}`);
 

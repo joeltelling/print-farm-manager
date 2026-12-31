@@ -2,6 +2,7 @@ const express = require('express');
 const multer  = require('multer');
 const path    = require('path');
 const fs      = require('fs');
+const partLedger = require('../partLedger');
 
 const router   = express.Router();
 const GCODE_DIR = path.join(__dirname, '..', 'gcode');
@@ -70,9 +71,12 @@ module.exports = (db) => {
     const jobs            = db.prepare('SELECT * FROM jobs').all();
     const printer_events  = db.prepare('SELECT * FROM printer_events').all();
     const printer_models  = db.prepare('SELECT * FROM printer_models').all();
+    const printer_groups  = db.prepare('SELECT * FROM printer_groups').all();
     const filament_types  = db.prepare('SELECT * FROM filament_types').all();
     const filament_colors = db.prepare('SELECT * FROM filament_colors').all();
     const settings        = db.prepare('SELECT * FROM settings').all();
+    partLedger.ensureSchema(db);
+    const part_qty_ledger = db.prepare('SELECT * FROM part_qty_ledger').all();
 
     // Embed gcode files as base64, keyed by their on-disk basename
     const gcodeFiles = {};
@@ -93,9 +97,11 @@ module.exports = (db) => {
       jobs,
       printer_events,
       printer_models,
+      printer_groups,
       filament_types,
       filament_colors,
       settings,
+      part_qty_ledger,
       gcode_files: gcodeFiles,
     };
 
@@ -141,12 +147,18 @@ module.exports = (db) => {
       // keys at all — guard each so restoring one doesn't wipe current config with nothing
       // to restore it from. New backups always include all of them together.
       const hasPrinterModels  = Array.isArray(backup.printer_models);
+      const hasPrinterGroups  = Array.isArray(backup.printer_groups);
       const hasFilamentTypes  = Array.isArray(backup.filament_types);
       const hasFilamentColors = Array.isArray(backup.filament_colors);
       const hasSettings       = Array.isArray(backup.settings);
 
+      partLedger.ensureSchema(db);
+
       const restore = db.transaction(() => {
-        // Delete in FK dependency order
+        // Delete in FK dependency order. The part ledger is always cleared: its rows
+        // describe the parts being replaced. Ledger rows in the backup are restored
+        // below; parts from an older backup without them are rebuilt after the insert.
+        db.prepare('DELETE FROM part_qty_ledger').run();
         db.prepare('DELETE FROM printer_events').run();
         db.prepare('DELETE FROM jobs').run();
         db.prepare('DELETE FROM gcodes').run();
@@ -156,6 +168,7 @@ module.exports = (db) => {
         if (hasFilamentColors) db.prepare('DELETE FROM filament_colors').run(); // before filament_types — FK on type_id
         if (hasFilamentTypes)  db.prepare('DELETE FROM filament_types').run();
         if (hasPrinterModels)  db.prepare('DELETE FROM printer_models').run();
+        if (hasPrinterGroups)  db.prepare('DELETE FROM printer_groups').run();
         if (hasSettings)       db.prepare('DELETE FROM settings').run();
 
         // Reinsert with original IDs so FK relationships are preserved. Each inserter
@@ -169,13 +182,16 @@ module.exports = (db) => {
           job:            makeInserter(db, 'jobs', backup.jobs || []),
           printer_event:  makeInserter(db, 'printer_events', backup.printer_events || []),
           printer_model:  makeInserter(db, 'printer_models', backup.printer_models || []),
+          printer_group:  makeInserter(db, 'printer_groups', backup.printer_groups || []),
           filament_type:  makeInserter(db, 'filament_types', backup.filament_types || []),
           filament_color: makeInserter(db, 'filament_colors', backup.filament_colors || []),
           setting:        makeInserter(db, 'settings', backup.settings || []),
+          ledger:         makeInserter(db, 'part_qty_ledger', backup.part_qty_ledger || []),
         };
 
         // printer_models before printers — printers.model refers to it logically
         for (const m of (backup.printer_models || [])) stmts.printer_model.run(m);
+        for (const g of (backup.printer_groups || [])) stmts.printer_group.run(g);
         for (const p of (backup.printers || [])) stmts.printer.run(p);
         for (const p of (backup.projects || [])) stmts.project.run(p);
         for (const p of (backup.parts    || [])) stmts.part.run(p);
@@ -189,12 +205,17 @@ module.exports = (db) => {
         for (const t of (backup.filament_types  || [])) stmts.filament_type.run(t);
         for (const c of (backup.filament_colors || [])) stmts.filament_color.run(c);
         for (const s of (backup.settings || [])) stmts.setting.run(s);
+        for (const l of (backup.part_qty_ledger || [])) stmts.ledger.run(l);
+
+        // Parts with no ledger rows (a backup from before the ledger existed) get the
+        // same one-time history rebuild as an upgraded install.
+        partLedger.rebuildMissingLedgers(db);
 
         // Sync auto-increment counters so new inserts don't collide
         for (const [table, col] of [
           ['printers', 'printers'], ['projects', 'projects'],
           ['parts', 'parts'], ['gcodes', 'gcodes'], ['jobs', 'jobs'],
-          ['printer_events', 'printer_events'],
+          ['printer_events', 'printer_events'], ['part_qty_ledger', 'part_qty_ledger'],
           ['filament_types', 'filament_types'], ['filament_colors', 'filament_colors'],
         ]) {
           db.prepare(`
@@ -206,7 +227,7 @@ module.exports = (db) => {
 
       restore();
 
-      console.log(`[backup] Farm restored — ${backup.printers.length} printers, ${backup.projects.length} projects, ${backup.gcodes.length} gcodes, ${backup.jobs.length} jobs, ${(backup.printer_events || []).length} events, ${(backup.printer_models || []).length} printer models, ${(backup.filament_types || []).length} filament types, ${(backup.filament_colors || []).length} filament colors`);
+      console.log(`[backup] Farm restored: ${backup.printers.length} printers, ${backup.projects.length} projects, ${backup.gcodes.length} gcodes, ${backup.jobs.length} jobs, ${(backup.printer_events || []).length} events, ${(backup.printer_models || []).length} printer models, ${(backup.printer_groups || []).length} groups, ${(backup.filament_types || []).length} filament types, ${(backup.filament_colors || []).length} filament colors, ${(backup.part_qty_ledger || []).length} ledger rows`);
 
       res.json({
         ok: true,
@@ -217,8 +238,10 @@ module.exports = (db) => {
         jobs:            (backup.jobs            || []).length,
         printer_events:  (backup.printer_events  || []).length,
         printer_models:  (backup.printer_models  || []).length,
+        printer_groups:  (backup.printer_groups  || []).length,
         filament_types:  (backup.filament_types  || []).length,
         filament_colors: (backup.filament_colors || []).length,
+        part_qty_ledger: (backup.part_qty_ledger || []).length,
       });
     } catch (err) {
       console.error('[backup] restore error:', err);
