@@ -2,6 +2,25 @@
 
 ---
 
+## 2026-12-31: lockfile refresh for the remaining security advisories
+
+Clears the open Dependabot alerts that only needed a newer patch release inside the existing version ranges. No `package.json` ranges change, so nothing new is installed beyond the patched versions.
+
+- shell-quote 1.10.0 to 1.12.1 (critical advisory: command injection in `quote()`). Pulled in by `concurrently`, which only runs the `npm run dev` script.
+- qs 6.16.2 and 6.15.4 to 6.16.3, now one copy (two moderate DoS advisories). Used by Express to parse query strings, so this one reaches the running server.
+- brace-expansion 1.1.18 and 2.1.4 to 1.1.22 and 2.1.8, js-yaml 3.15.2 to 3.15.3: test tooling only (Jest).
+- client: semver 6.3.1 to 6.3.2 (build tooling only, via Babel).
+
+Still open: basic-ftp (Bambu FTP uploads), held until the new major version is tested against a real Bambu printer; and glob/minimatch inside Jest, which need a Jest release that allows glob 16 (test tooling only, never shipped).
+
+Verified with the full server suite and a client build. Supersedes Dependabot #89, #86, and #108.
+
+### Changes
+- `package-lock.json`: shell-quote, qs, brace-expansion, js-yaml patch releases.
+- `client/package-lock.json`: semver patch release (edited by hand so npm 10 would not strip the `libc` fields a newer npm wrote).
+
+---
+
 ## 2026-12-31: force-cancelled jobs could be credited, and a dropped Centauri never stopped reconnecting
 
 A review of the open pull request backlog turned up three bugs already on main. An adversarial review of the fixes turned up three more close by, fixed here too.
