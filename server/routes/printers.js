@@ -436,10 +436,18 @@ module.exports = (db, scheduler = null) => {
       SELECT * FROM jobs WHERE printer_id = ? AND status IN ('printing', 'uploading')
       ORDER BY started_at DESC LIMIT 1
     `).get(printer.id);
+    // A cancelled job only counts if no newer job exists on this printer. Cancelled rows
+    // can outlive their print (a force-cancelled job stays cancelled after Set Ready, and
+    // batch Set Ready releases a stopped one without resolving it). Without this, a later
+    // Bad Print marked that stale row failed and left the bad plate's credit in place.
     if (!job) {
       job = db.prepare(`
-        SELECT * FROM jobs WHERE printer_id = ? AND status = 'cancelled'
-        ORDER BY finished_at DESC LIMIT 1
+        SELECT * FROM jobs j WHERE j.printer_id = ? AND j.status = 'cancelled'
+          AND NOT EXISTS (
+            SELECT 1 FROM jobs j2
+            WHERE j2.printer_id = j.printer_id AND j2.id != j.id AND j2.created_at > j.created_at
+          )
+        ORDER BY j.finished_at DESC LIMIT 1
       `).get(printer.id);
     }
     if (!job) {

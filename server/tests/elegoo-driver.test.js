@@ -256,6 +256,56 @@ describe('connection lifecycle', () => {
     expect((await elegoo.getStatus(printer)).status).toBe('IDLE');
     expect(SDCPPrinterWS).toHaveBeenCalledTimes(2);
   });
+
+  test('a status request that never answers returns OFFLINE and drops the connection', async () => {
+    const printer = nextPrinter();
+    mockClient.GetStatus.mockResolvedValueOnce({ Status: { PrintInfo: { Status: 0 } } });
+    await elegoo.getStatus(printer);
+
+    jest.useFakeTimers();
+    try {
+      mockClient.GetStatus.mockImplementationOnce(() => new Promise(() => {}));
+      const pendingStatus = elegoo.getStatus(printer);
+      await jest.advanceTimersByTimeAsync(8000);
+      const result = await pendingStatus;
+
+      expect(result.status).toBe('OFFLINE');
+      expect(mockClient.AutoReconnect).toBe(false);
+      expect(mockClient.Disconnect).toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test('a poll whose attempt was dropped does not tear down the newer attempt', async () => {
+    const printer = nextPrinter();
+    const makeClient = () => {
+      let finish;
+      const c = {
+        ...mockClient,
+        on: jest.fn(),
+        Disconnect: jest.fn(),
+        Connect: jest.fn(() => new Promise(r => { finish = r; })),
+        GetStatus: jest.fn().mockResolvedValue({ Status: { PrintInfo: { Status: 0 } } }),
+      };
+      return { c, finish: () => finish() };
+    };
+    const first = makeClient();
+    const second = makeClient();
+    SDCPPrinterWS.mockImplementationOnce(() => first.c).mockImplementationOnce(() => second.c);
+
+    const pollA = elegoo.getStatus(printer);
+    elegoo.dropConnection(printer.id);        // e.g. the operator edited the printer's IP
+    const pollB = elegoo.getStatus(printer);  // starts a fresh attempt on the new details
+
+    first.finish();
+    expect((await pollA).status).toBe('OFFLINE');
+
+    second.finish();
+    expect((await pollB).status).toBe('IDLE');
+    expect(second.c.Disconnect).not.toHaveBeenCalled();
+    expect(second.c.AutoReconnect).toBe(5000);
+  });
 });
 
 // ─── uploadAndPrint ───────────────────────────────────────────────────────────

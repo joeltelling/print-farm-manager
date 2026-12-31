@@ -169,15 +169,17 @@ The dispatched job is marked `printing` before the next poll has updated the pri
 
 Marks the printer's most relevant active or recently-completed job as `failed`, undoes the `completed_qty` increment if needed, reopens the Part and Project if needed, and decommissions the printer (`is_active = 0`).
 
-**Job selection — two-query priority:**
+**Job selection, in priority order:**
 
 1. **Active first:** finds the most recent `printing` or `uploading` job (`ORDER BY started_at DESC`). These jobs were never credited to `completed_qty`, so no undo is needed.
-2. **Finished fallback:** if no active job exists, finds the most recent `finished` job — but only if no subsequent job was created for this printer after it finished. This scope guard prevents the endpoint from reaching back and decrementing `completed_qty` on an old job from a previous cycle when the printer is held for an unrelated reason.
+2. **Stopped next:** the most recent `cancelled` job, but only if no newer job exists on this printer. Cancelled rows can outlive their print (a force-cancelled job stays `cancelled` after Set Ready), so without this guard a stale one would shadow the finished plate the operator is actually rejecting. A cancelled job was never credited, so no undo is needed.
+3. **Finished fallback:** if neither exists, finds the most recent `finished` job, but only if no subsequent job was created for this printer after it finished. This scope guard prevents the endpoint from reaching back and decrementing `completed_qty` on an old job from a previous cycle when the printer is held for an unrelated reason.
 
 **Per-status behaviour:**
 - `finished`: `completed_qty` decremented by what the job currently contributes, its net in `part_qty_ledger`. That is `parts_per_plate` unless an operator already corrected the plate's count (a plate confirmed as 3 of 4 good deducts 3); nothing is deducted if it already contributes 0. Part reopened if it was closed by this job; Project reopened if it was completed.
 - `printing` — no qty change (was never credited).
-- `uploading` — no qty change (print never started).
+- `uploading`: no qty change (print never started).
+- `cancelled`: no qty change (never credited).
 
 If no tracked job matches any of the above, the printer is still decommissioned — operator intent is always to take the machine offline.
 

@@ -4,31 +4,37 @@
 
 ## 2026-12-31: force-cancelled jobs could be credited, and a dropped Centauri never stopped reconnecting
 
-A review of the open pull request backlog turned up three bugs already on main.
+A review of the open pull request backlog turned up three bugs already on main. An adversarial review of the fixes turned up three more close by, fixed here too.
 
 **A force-cancelled job could be credited as good parts.** Force Cancel (`DELETE /api/jobs/:id?force=true`) left the job `cancelled` with `finished_at` stamped, exactly like a print the operator stopped on the printer's screen. Set Ready's missed-finish path credited the printer's newest cancelled job with no other check. Scenario: an upload fails, the printer is held, the operator force-cancels the stuck row from the Jobs page, then presses Set Ready on Fleet. Nothing printed, but `parts_per_plate` was added to the part. The same lookup could also credit two other jobs that never finished printing: an older stopped job behind a newer one on the same printer, and an upload cancelled by force-completing its project (no `finished_at`).
 
 Set Ready now credits a cancelled job only through `confirmCount.stoppedJobToCredit()`: the printer's newest cancelled job, not force-cancelled, with `finished_at` stamped, and with no newer job on that printer. Anything else credits nothing, and an older cancelled job is never reached by falling through. The credit that remains is backed by one real event (a print the printer reported STOPPED, which the operator confirms on Fleet), and it still cannot repeat: crediting marks the job `finished`.
 
-**Force Cancel did not hold the printer.** With the job row gone, nothing held the printer (the poller only holds on FINISHED when an active job exists), so the next dispatch could go onto a bed that still had a print on it. Force Cancel now holds the printer and records a `job_cancelled` event. Set Ready releases it. Fleet shows "Last job was force-cancelled: no parts will be credited" in place of the count input.
+**Force Cancel did not hold the printer.** With the job row gone, nothing held the printer (the poller only holds on FINISHED when an active job exists), so the next dispatch could go onto a bed that still had a print on it. Force Cancel now holds the printer and records a `job_cancelled` event. Set Ready releases it. Fleet shows "Last job was force-cancelled: no parts will be credited" in place of the count input. A force-cancel that lands while the upload is still in flight could still put the file on the printer after the operator had pressed Set Ready; the scheduler now holds the printer again when that upload lands, with a notification asking the operator to check the bed.
+
+**Bad Print could reject the wrong job.** `mark-job-failure` picked the printer's newest cancelled job before looking at finished ones, with no check that a newer job existed. A force-cancelled row stays `cancelled` after Set Ready, so a later Bad Print on that printer marked the stale row failed and left the bad plate's credit in place. A cancelled job is now chosen only when no newer job exists on the printer.
 
 **A dropped Elegoo Centauri Carbon connection never stopped reconnecting.** sdcp's socket close handler reconnects unless `AutoReconnect` is exactly `false`, and `dropConnection` only called `Disconnect()`. Every drop (each failed poll of an unreachable printer, and every edit, delete, or decommission) left a hidden client reconnecting every 5 s for the life of the process. Separately, `AutoReconnect` was switched on before the first connection, which makes sdcp swallow connection errors, so `getStatus` for an unreachable Centauri could hang instead of returning OFFLINE. The driver now enables auto-reconnect only after the first connection succeeds, caps each attempt at 8 s, shares one attempt between concurrent callers, discards an attempt whose printer was dropped meanwhile, and turns auto-reconnect off before disconnecting. Written from the sdcp 0.5.4 source in `node_modules/sdcp`; not yet validated on hardware.
 
-Not fixed here, reported separately: sdcp's UDP discovery opens a socket it never closes, so each first connection attempt to a Centauri still leaks one socket (one per poll while it is unreachable, as before).
+Three more Centauri problems are fixed alongside it. A status request to a printer that stopped answering never settled (it now gives up after 8 s, returns OFFLINE, and drops the connection). sdcp's UDP discovery, which runs on each first connection attempt, had no timeout and never closed its socket, so every failed poll of an unreachable Centauri leaked one socket. `patches/sdcp+0.5.4.patch` now closes that socket on every outcome and passes a 5 s timeout. A poll whose attempt was dropped mid-connect no longer tears down the newer attempt that replaced it.
 
-Verified with the full server suite and a client build. The new tests fail against the previous code. Not yet run on the production farm.
+Verified with the full server suite and a client build. The new tests fail against the previous code. A socket-count script shows 3 UDP sockets left open after 3 failed Centauri connections before the patch, 0 after. Not yet run on the production farm, and the Centauri changes are not yet validated on hardware. The farm picks up the sdcp patch through the `npm install` that update.bat already runs.
 
 ### Changes
 - `server/db.js`: additive `jobs.force_cancelled INTEGER NOT NULL DEFAULT 0`, placed after the `jobs` table rebuild that copies rows with `SELECT *`.
 - `server/routes/jobs.js`: force-cancel sets `force_cancelled = 1`, holds the printer, and writes a `job_cancelled` printer event, in one transaction. Queued cancels are unchanged.
 - `server/confirmCount.js`: new `stoppedJobToCredit()`, the single rule for which cancelled job Set Ready may credit.
 - `server/index.js`: set-ready's cancelled-job lookup uses `stoppedJobToCredit()`.
-- `server/routes/printers.js`: `GET /api/printers` adds `last_job_force_cancelled`.
+- `server/routes/printers.js`: `GET /api/printers` adds `last_job_force_cancelled`. `mark-job-failure` picks a cancelled job only when no newer job exists on the printer.
+- `server/scheduler.js`: an upload that lands after its job was force-cancelled holds the printer and notifies the operator (`_holdForCancelledUpload`).
 - `client/src/pages/Fleet.jsx`: no count input for a force-cancelled last job, with a note instead. `client/src/pages/Jobs.jsx`: the Force Cancel confirm says the printer is held and nothing is credited.
-- `server/drivers/elegoo-centauri.js`: connection lifecycle as above (`shutdownClient`, pending-attempt map, `CONNECT_TIMEOUT_MS`, `RECONNECT_INTERVAL_MS`).
+- `server/drivers/elegoo-centauri.js`: connection lifecycle as above (`shutdownClient`, pending-attempt map, `CONNECT_TIMEOUT_MS`, `RECONNECT_INTERVAL_MS`, `STATUS_TIMEOUT_MS`, the `CONNECTION_DROPPED` error code).
+- `patches/sdcp+0.5.4.patch`: `Broadcast` closes its UDP socket on success, timeout, socket error, and bad JSON (the timeout path also returned before marking itself timed out); `Connect` passes a 5 s discovery timeout.
 - `server/tests/confirm-count.test.js`, `set-ready.test.js`, `jobs-cancel.test.js`, `elegoo-driver.test.js`, `backup-restore.test.js`: regression tests for each bug, the new field, and the column round-tripping through backup and restore.
-- `server/tests/printers-decommission.test.js`: inline `jobs` schema gained `force_cancelled`, which `GET /api/printers` now reads.
-- `docs/api.md`, `docs/database.md`, `docs/web-app.md`, `docs/driver-authoring.md`: force-cancel, Set Ready's cancelled-job rule, the new column and field, and the `dropConnection` requirement that a client cannot come back on its own.
+- `server/tests/printers-decommission.test.js`: inline `jobs` schema gained `force_cancelled`, which `GET /api/printers` now reads; a stale cancelled job no longer shadows the finished plate Bad Print rejects.
+- `server/tests/scheduler-file.test.js`: an upload landing after force-cancel now expects the hold and notification.
+- `server/tests/set-ready-stopped-guard.test.js`: new source-level guard that set-ready picks a stopped job only through `stoppedJobToCredit()` (server/index.js cannot be imported in a test).
+- `docs/api.md`, `docs/database.md`, `docs/web-app.md`, `docs/driver-authoring.md`, `docs/multi-brand.md`: mark-job-failure's job selection, the Centauri connection notes and sdcp patch, force-cancel, Set Ready's cancelled-job rule, the new column and field, and the `dropConnection` requirement that a client cannot come back on its own.
 
 ## 2026-12-31: dependency security pass, including the react-router v7 upgrade
 

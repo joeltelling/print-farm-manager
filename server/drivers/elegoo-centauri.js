@@ -30,6 +30,30 @@ const RECONNECT_INTERVAL_MS = 5000;
 // has no timeout of its own), so getStatus never returns OFFLINE.
 const CONNECT_TIMEOUT_MS = 8000;
 
+// Upper bound on one status request over an established connection. sdcp only answers a
+// request when a matching reply arrives and never fails pending requests when the socket
+// goes quiet, so a printer that freezes or loses power without closing the TCP
+// connection would leave getStatus pending forever. Same ~8 s budget as connecting.
+const STATUS_TIMEOUT_MS = 8000;
+
+// Error code for an attempt discarded because its printer was dropped mid-connect.
+const DROPPED = 'CONNECTION_DROPPED';
+
+// Rejects with a timeout error if `promise` has not settled within `ms`.
+async function withTimeout(promise, ms, what) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${what} timed out after ${ms} ms`)), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // ─── Connection management ────────────────────────────────────────────────────
 
 // Stops a client for good. sdcp's socket 'close' handler reconnects unless
@@ -82,26 +106,20 @@ async function connect(printer, attempt) {
     if (process.env.DEBUG_ELEGOO) console.warn(`[elegoo] ${printer.name} error:`, err?.message || err);
   });
 
-  let timer;
   try {
-    await Promise.race([
-      client.Connect(printer.ip),
-      new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`connect timed out after ${CONNECT_TIMEOUT_MS} ms`)), CONNECT_TIMEOUT_MS);
-      }),
-    ]);
+    await withTimeout(client.Connect(printer.ip), CONNECT_TIMEOUT_MS, 'connect');
   } catch (err) {
     shutdownClient(client);
     throw err;
-  } finally {
-    clearTimeout(timer);
   }
 
   // The printer was edited, deleted, or decommissioned while this attempt was in flight:
   // its connection details may be stale. Discard it; the next poll connects afresh.
   if (attempt.dropped) {
     shutdownClient(client);
-    throw new Error('connection dropped while connecting');
+    const err = new Error('connection dropped while connecting');
+    err.code = DROPPED;
+    throw err;
   }
 
   client.AutoReconnect = RECONNECT_INTERVAL_MS;
@@ -170,7 +188,7 @@ function mapStatus(printInfo) {
 async function getStatus(printer) {
   try {
     const client = await getConnection(printer);
-    const raw = await client.GetStatus();
+    const raw = await withTimeout(client.GetStatus(), STATUS_TIMEOUT_MS, 'status request');
 
     const printInfo = raw?.Status?.PrintInfo ?? raw?.PrintInfo ?? raw;
     const status = mapStatus(printInfo);
@@ -200,8 +218,10 @@ async function getStatus(printer) {
       : null;
 
     return { status, progress, timeRemaining, currentFile };
-  } catch (_) {
-    dropConnection(printer.id);
+  } catch (err) {
+    // An attempt discarded by dropConnection is already gone; dropping again here would
+    // cancel the fresh attempt another caller may have started since (e.g. after an edit).
+    if (err?.code !== DROPPED) dropConnection(printer.id);
     return { status: 'OFFLINE', progress: null, timeRemaining: null, currentFile: null };
   }
 }
