@@ -610,6 +610,16 @@ Each field falls back independently: a file with a time but no weight keeps the 
 
 A part only becomes a real dispatch candidate once it has at least one matching G-code (the scheduler's candidate query joins on `gcodes`). A successful upload triggers a scheduler sweep immediately, so an idle printer can pick up the part right away instead of waiting for a manual dispatch or the next printer status transition.
 
+**Filename and limits:** the uploaded filename is reduced to its basename before it is used, so any path components in the client-supplied name are discarded from both the on-disk name (`filepath`) and the displayed `filename`. Maximum upload size is 500 MB, one file per request. Exceeding either limit returns `400` with multer's message as the error, and nothing is stored (a partially written file is removed):
+
+```json
+{ "error": "File too large" }
+```
+
+```json
+{ "error": "Too many files" }
+```
+
 ### `PUT /api/gcodes/:id`
 
 Update `est_print_secs`, `material_grams`, `allowed_groups`, `required_material`, and/or `required_color` for a G-code. Omitting a field leaves it unchanged; sending `null` (or, for the time/material fields, `""`) clears it back to "inherit from project / unrestricted".

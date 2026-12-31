@@ -194,6 +194,58 @@ describe('POST /api/gcodes/upload', () => {
     uploadedPath = res.body.filepath;
   });
 
+  test('stored filename is always a basename (defense-in-depth)', async () => {
+    // Busboy already basenames multipart filenames (preservePath off), so a path-bearing
+    // name arrives here stripped; path.basename in the storage callback locks that in.
+    // Dedicated model so the (part_id, printer_model) pair is unique among these tests.
+    db.prepare(`INSERT OR IGNORE INTO printer_models VALUES ('trav', 'Traversal', 'prusa')`).run();
+    const tmpFile = makeTempGcode('traversal_src.bgcode');
+
+    const res = await request(app)
+      .post('/api/gcodes/upload')
+      .attach('file', tmpFile, { filename: '../../../pwned.bgcode' })
+      .field('part_id', '1')
+      .field('parts_per_plate', '4')
+      .field('printer_model', 'trav');
+
+    fs.unlinkSync(tmpFile);
+
+    expect(res.status).toBe(201);
+    expect(res.body.filepath).not.toMatch(/[\\/]/);
+    expect(res.body.filepath).toMatch(/pwned\.bgcode$/);
+
+    const stored = path.join(GCODE_DIR, res.body.filepath);
+    expect(fs.existsSync(stored)).toBe(true);
+    expect(fs.existsSync(path.resolve(GCODE_DIR, '..', '..', '..', 'pwned.bgcode'))).toBe(false);
+
+    uploadedPath = stored;
+  });
+
+  test('rejects more than one file per request (files limit)', async () => {
+    const a = makeTempGcode('multi_a.bgcode');
+    const b = makeTempGcode('multi_b.bgcode');
+    const rowsBefore = db.prepare('SELECT COUNT(*) AS n FROM gcodes').get().n;
+
+    const res = await request(app)
+      .post('/api/gcodes/upload')
+      .attach('file', a)
+      .attach('file', b)
+      .field('part_id', '1')
+      .field('parts_per_plate', '4')
+      .field('printer_model', 'mk4s');
+
+    fs.unlinkSync(a);
+    fs.unlinkSync(b);
+
+    // Multer's LIMIT_FILE_COUNT message, passed through by the route's catch. Without the
+    // files limit the second part instead trips upload.single's "Unexpected file field", so
+    // asserting the message (not just the 400) proves the limit is what rejected it.
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe('Too many files');
+    expect(db.prepare('SELECT COUNT(*) AS n FROM gcodes').get().n).toBe(rowsBefore);
+    expect(fs.readdirSync(GCODE_DIR).filter(f => /multi_[ab]\.bgcode$/.test(f))).toEqual([]);
+  });
+
   test('returns 400 when no file is attached', async () => {
     const res = await request(app)
       .post('/api/gcodes/upload')
