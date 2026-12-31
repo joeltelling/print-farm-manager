@@ -224,6 +224,7 @@ describe('POST /api/gcodes/upload', () => {
   test('rejects more than one file per request (files limit)', async () => {
     const a = makeTempGcode('multi_a.bgcode');
     const b = makeTempGcode('multi_b.bgcode');
+    const rowsBefore = db.prepare('SELECT COUNT(*) AS n FROM gcodes').get().n;
 
     const res = await request(app)
       .post('/api/gcodes/upload')
@@ -236,7 +237,13 @@ describe('POST /api/gcodes/upload', () => {
     fs.unlinkSync(a);
     fs.unlinkSync(b);
 
+    // Multer's LIMIT_FILE_COUNT message, passed through by the route's catch. Without the
+    // files limit the second part instead trips upload.single's "Unexpected file field", so
+    // asserting the message (not just the 400) proves the limit is what rejected it.
     expect(res.status).toBe(400);
+    expect(res.body.error).toBe('Too many files');
+    expect(db.prepare('SELECT COUNT(*) AS n FROM gcodes').get().n).toBe(rowsBefore);
+    expect(fs.readdirSync(GCODE_DIR).filter(f => /multi_[ab]\.bgcode$/.test(f))).toEqual([]);
   });
 
   test('returns 400 when no file is attached', async () => {

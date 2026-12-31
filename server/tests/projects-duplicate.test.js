@@ -455,6 +455,32 @@ describe('POST /api/projects/:id/duplicate — gcode file copies', () => {
     createdFiles.push(destPath);
   });
 
+  test('a path-bearing gcodes.filename cannot place the copy outside GCODE_DIR', async () => {
+    // gcodes.filename is display text but feeds the copy's on-disk name. A crafted backup
+    // restore can carry a traversal name; three '..' segments are what it takes to climb
+    // out past the '<ts>_dup<id>_' prefix segment if the name is used verbatim.
+    const basename = `dup_traversal_src_${Date.now()}.bgcode`;
+    touchGcode(basename);
+    const escapeName = 'pfm_dup_escape.gcode';
+    const escapedPath = path.resolve(GCODE_DIR, '..', escapeName);
+    createdFiles.push(escapedPath); // cleanup if the guard ever regresses
+    seedGcode(sourcePartId, basename, { filename: `../../../${escapeName}`, filepath: basename });
+
+    const res = await request(app).post(`/api/projects/${sourceId}/duplicate`).send({ name: 'July' });
+    expect(res.status).toBe(201);
+
+    const newPartId = db.prepare('SELECT id FROM parts WHERE project_id = ?').get(res.body.project.id).id;
+    const newGcode  = db.prepare('SELECT * FROM gcodes WHERE part_id = ?').get(newPartId);
+    const destPath  = path.join(GCODE_DIR, newGcode.filepath);
+    createdFiles.push(destPath);
+
+    expect(newGcode.filepath).not.toMatch(/[\\/]/);
+    expect(newGcode.filepath).toMatch(/pfm_dup_escape\.gcode$/);
+    expect(path.dirname(destPath)).toBe(GCODE_DIR);
+    expect(fs.existsSync(destPath)).toBe(true);
+    expect(fs.existsSync(escapedPath)).toBe(false);
+  });
+
   test('gracefully handles missing source file — DB record still created', async () => {
     // Insert a gcode row pointing to a file that does not exist on disk
     seedGcode(sourcePartId, 'ghost_file.bgcode', { filepath: 'ghost_file.bgcode' });

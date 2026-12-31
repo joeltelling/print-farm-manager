@@ -10,22 +10,18 @@ const { normalizePrintTime, normalizeMaterialGrams } = require('../estimate-inpu
 
 const GCODE_DIR = path.join(__dirname, '..', 'gcode');
 
+// Largest single upload accepted. Sliced files for the biggest beds (XL, multi-plate
+// .3mf) stay well under 100 MB; this must exceed any real sliced file while still
+// stopping a runaway or accidental upload from filling the gcode volume. Overridable per
+// factory call (options.maxUploadBytes) so tests can exercise the limit with a tiny file.
+const MAX_UPLOAD_BYTES = 500 * 1024 * 1024;
+
 const storage = multer.diskStorage({
   destination: GCODE_DIR,
   // Busboy already reduces multipart filenames to their basename (preservePath off), so
   // this path.basename is defense-in-depth rather than relying on that transitive default.
   filename: (_req, file, cb) => cb(null, Date.now() + '_' + path.basename(file.originalname)),
 });
-const upload = multer({ storage, limits: { fileSize: 500 * 1024 * 1024, files: 1 } });
-
-function runUpload(req, res) {
-  return new Promise((resolve, reject) => {
-    upload.single('file')(req, res, (err) => {
-      if (err) reject(err);
-      else resolve();
-    });
-  });
-}
 
 // Model token in filename → internal ID
 const MODEL_TOKEN_MAP = {
@@ -100,7 +96,21 @@ function validateSliced3mf(filePath) {
 
 // scheduler is optional, only needed at runtime for sweepIdlePrinters after an upload
 // makes a part schedulable. Tests pass null so there is no live scheduler dependency.
-module.exports = (db, scheduler = null) => {
+module.exports = (db, scheduler = null, { maxUploadBytes = MAX_UPLOAD_BYTES } = {}) => {
+  // Multer errors (LIMIT_FILE_SIZE "File too large", LIMIT_FILE_COUNT "Too many files")
+  // surface as 400 with multer's message via the catch in POST /upload. On a size abort
+  // multer's disk storage removes the partial file itself.
+  const upload = multer({ storage, limits: { fileSize: maxUploadBytes, files: 1 } });
+
+  function runUpload(req, res) {
+    return new Promise((resolve, reject) => {
+      upload.single('file')(req, res, (err) => {
+        if (err) reject(err);
+        else resolve();
+      });
+    });
+  }
+
   // GET /api/gcodes — list, optionally filtered by part_id
   router.get('/', (req, res) => {
     const { part_id } = req.query;
@@ -197,7 +207,9 @@ module.exports = (db, scheduler = null) => {
     `).run(
       part_id,
       printer_model,
-      req.file.originalname,
+      // Same basename the on-disk name was built from, so the displayed name never
+      // carries path components either (Busboy has already stripped them in practice).
+      path.basename(req.file.originalname),
       req.file.filename,
       parseInt(parts_per_plate, 10),
       resolvedEstSecs,
@@ -294,3 +306,5 @@ module.exports = (db, scheduler = null) => {
 
   return router;
 };
+
+module.exports.MAX_UPLOAD_BYTES = MAX_UPLOAD_BYTES;

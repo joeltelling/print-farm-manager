@@ -2,6 +2,23 @@
 
 ---
 
+## 2026-12-31: G-code upload: harden filename handling and add upload limits
+
+The upload handler named the on-disk file `Date.now() + '_' + file.originalname`. The current stack routes multipart filenames through Busboy with `preservePath` unset (default `false`), which reduces a path-bearing filename to its basename before `file.originalname` is set, so the previous code was not writing outside `GCODE_DIR`. This adds `path.basename` in the filename callback as defense-in-depth, so the guarantee holds locally rather than relying on that transitive default, and adds multer `limits` (500 MB, one file per request) which the endpoint previously lacked. An over-limit upload returns `400` with multer's own message (the route's existing multer error handling), and multer removes the partial file. (Contributed by Graloth in #12.)
+
+The same defense-in-depth now covers the one other place a stored `gcodes.filename` becomes a disk path: `POST /api/projects/:id/duplicate` names each copy `<ts>_dup<id>_<filename>`. Normal uploads never produce a path-bearing `filename`, but a hand-edited or crafted backup restored through `POST /api/backup/restore` can, and a row such as `../../../evil.gcode` would previously have made the copy land outside `GCODE_DIR`. Duplicate now basenames it first.
+
+### Changes
+- `server/routes/gcodes.js`: `path.basename(file.originalname)` in the multer filename callback (defense-in-depth); added `limits: { fileSize: 500 MB, files: 1 }`. The basename is also what is stored in `gcodes.filename`. The size limit is the named constant `MAX_UPLOAD_BYTES` (exported), overridable via a third factory argument `{ maxUploadBytes }` for tests; multer is now built inside the factory to read it.
+- `server/routes/projects.js`: duplicate basenames `gcodes.filename` before building the copy's disk path.
+- `server/tests/gcodes.test.js`: assert the stored filename is always a basename, and that a second file in one request is rejected by the `files` limit specifically (multer's `Too many files`, not `upload.single`'s `Unexpected file field`, which is what main returned without the limit), with no row or file left behind.
+- `server/tests/gcodes-upload-limits.test.js` (new): an over-limit upload is rejected with `400 File too large`, creates no row, and leaves no partial file in `GCODE_DIR`.
+- `server/tests/projects-duplicate.test.js`: a traversal `filename` on a source G-code cannot place the duplicate's copy outside `GCODE_DIR`.
+- `docs/api.md`: upload filename and limit behavior, with the `400` error bodies.
+- `docs/server.md`: the gcodes factory's `options` argument.
+
+---
+
 ## 2026-12-31: force-cancelled jobs could be credited, and a dropped Centauri never stopped reconnecting
 
 A review of the open pull request backlog turned up three bugs already on main. An adversarial review of the fixes turned up three more close by, fixed here too.
@@ -573,16 +590,6 @@ With the repo now public, printer manufacturers and community members may want t
 Covers: the four-function driver interface with exact return shapes and error contracts (`UPLOAD_CONFLICT`, never-throw `getStatus`, resolve-only-when-started `uploadAndPrint`), the `printer` row fields drivers may use, the canonical status table with what the poller/scheduler do on each transition, the no-double-credit rules for `FINISHED` (reconnect flapping, cold start, STOPPED vs ERROR disambiguation, synthesized FINISHED), the stateless vs persistent-connection patterns with named reference drivers, a six-step registration checklist (including every `Settings.jsx` touch point), a real-hardware test matrix, and dev-without-a-fleet tips.
 
 No code changes. `docs/README.md` gained an index row; `CONTRIBUTING.md`'s Printer Drivers section now links to the guide.
-
----
-
-## 2026-07-05 - G-code upload: harden filename handling and add upload limits
-
-The upload handler named the on-disk file `Date.now() + '_' + file.originalname`. The current stack routes multipart filenames through Busboy with `preservePath` unset (default `false`), which reduces a path-bearing filename to its basename before `file.originalname` is set, so the previous code was not writing outside `GCODE_DIR`. This adds `path.basename` in the filename callback as defense-in-depth, so the guarantee holds locally rather than relying on that transitive default, and adds multer `limits` (500 MB, one file per request) which the endpoint previously lacked.
-
-### Changes
-- `server/routes/gcodes.js`: `path.basename(file.originalname)` in the multer filename callback (defense-in-depth); added `limits: { fileSize: 500 MB, files: 1 }`.
-- `server/tests/gcodes.test.js`: assert the stored filename is always a basename, and that a second file in one request is rejected by the `files` limit.
 
 ---
 
