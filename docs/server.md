@@ -37,7 +37,7 @@
 - **Retention:** the newest 24 snapshots are kept (`KEEP_COUNT`). Because only distinct states are saved, that is about a day of hourly history while printing and much further back when the farm sits idle.
 - A failed snapshot is logged and retried at the next hourly check.
 
-These snapshots are separate from the JSON export in Settings (`GET /api/backup`), and they are what `audit-dry-run.js --db` and the backup-file workflows in this repo use.
+These snapshots are separate from the JSON export in Settings (`GET /api/backup`), and any of them is a suitable input for `audit-dry-run.js --db <file>`.
 
 ## Configuration
 
