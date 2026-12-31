@@ -2,6 +2,21 @@
 
 ---
 
+## 2026-12-31: dependency security pass, including the react-router v7 upgrade
+
+A triage of the Dependabot backlog after the open-source release found 45 open alerts on main (3 critical, 17 high). Each open Dependabot PR was checked against how this app uses the package, its changelog was read for breaking changes, and the merged set was run through the full server suite and a client build. Bumps that main had already covered, or that a newer bump made redundant, were closed instead of merged.
+
+**react-router v7.** The 2026-09-01 pass left `react-router-dom` on 6.x because the two advisories against it (open redirect and constructor injection) have no 6.x fix, only the v7 major. This app uses plain declarative routing (`BrowserRouter`, `Routes`, `Route`, `NavLink`, `Link`, `useNavigate`, `useParams`, `useLocation`, `useSearchParams`) with no splat routes, relative links, lazy routes, or data-router loaders, which are the patterns the official v6 to v7 upgrade guide lists as behavior changes. No source change was needed.
+
+**Held back: `basic-ftp` 5 to 6** (#100). It is a major bump of the library every Bambu upload goes through, it changes data-connection host handling, and the driver tests mock it. It waits for one real Bambu upload, print start, and file delete on the new version.
+
+Verified with the full server test suite (46 suites, 714 tests) and a client production build on Node 22. Not yet run on the production farm: after updating, click through each page once and send one print to a printer of each brand.
+
+### Changes
+- `client/package.json`, `client/package-lock.json`: `react-router-dom` and `react-router` 6.30.6 to 7.18.8 (#101); `vite` 8.0.16 to 8.4.4, which also lifts `postcss` and `source-map-js` (#104).
+- `package.json`, `package-lock.json`: `axios` 1.20.0 to 1.22.0, which brings `follow-redirects` 1.16.3 (#106); `papaparse` 5.5.3 to 5.7.1, fixing a CSV import parsing DoS (#105); `multer` 2.2.0 to 2.5.0 (#95); `express` 4.22.3 with `qs` (#98); `body-parser` 1.20.9 (#99); `cross-spawn` 7.1.2, two Windows argument-injection fixes (#103); `proxy-addr` 2.0.8 (#88); `ws` 8.23.4 (#109); `ip-address` 10.7.6 (#96); `semver` 6.3.2 (#107).
+- `docs/web-app.md`: dependency table shows `react-router-dom` ^7.18.8.
+
 ## 2026-10-11: automatic snapshots only when the database changed
 
 Joel came back to the farm after it had sat idle for over a week between jobs and found the server console full of nothing but `[backup] Saved` and `[backup] Pruned` lines. `server/backup.js` wrote a full database snapshot every hour regardless of activity and kept the newest 24, so a quiet farm produced 48 identical log lines a day. Worse, all 24 kept snapshots were copies of the idle state: the last snapshot from before the farm went quiet aged out after a single day.

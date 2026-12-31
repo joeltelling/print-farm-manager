@@ -421,7 +421,7 @@ authoritative. See the Schedule Page section above and [docs/schedule.md](schedu
 |---|---|---|
 | `react` | ^18.3.1 | UI framework |
 | `react-dom` | ^18.3.1 | DOM renderer |
-| `react-router-dom` | ^6.24.0 | Client-side routing |
+| `react-router-dom` | ^7.18.8 | Client-side routing |
 | `vite` | ^5.3.1 | Dev server and bundler |
 | `@vitejs/plugin-react` | ^4.3.1 | JSX transform + Fast Refresh |
 
