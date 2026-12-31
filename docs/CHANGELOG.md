@@ -2,6 +2,18 @@
 
 ---
 
+## 2026-12-31: the sdcp patch update now applies on an existing install
+
+The sdcp fix from earlier today (closing the UDP discovery socket) rewrote `patches/sdcp+0.5.4.patch` in place. Running update.bat's `npm install` on a copy of the farm's install showed that does not work on a machine that already had the old patch applied: npm does not reinstall sdcp (same version), and patch-package cannot apply the new patch over the old one, so it printed `Failed to apply patch for package sdcp`. update.bat only checks that `node_modules` exists, so it would have carried on and started the server with the old patch, silently without the socket fix. Fresh installs, CI, and Docker were unaffected, which is why the earlier checks passed.
+
+The patch is now split in sequence, the way patch-package supports for stacked changes: `001+initial` is byte-identical to the old patch (patch-package sees it is already applied and skips it), and `002+close-discovery-socket` holds only the new changes and applies on top. Tested against all three starting states: old patch only (the farm), already fully patched, and a fresh `npm ci`. Each ends with the same fully patched files and no errors. Not yet run on the farm machine itself.
+
+### Changes
+- `patches/sdcp+0.5.4.patch`: replaced by `patches/sdcp+0.5.4+001+initial.patch` (the original patch, unchanged) and `patches/sdcp+0.5.4+002+close-discovery-socket.patch` (the UDP socket and discovery timeout changes).
+- `Dockerfile`, `docs/multi-brand.md`: name the new patch files.
+
+---
+
 ## 2026-12-31: configurable Moonraker port for the Klipper connector
 
 The Klipper driver hardcoded Moonraker's port as 7125 for every printer, so an operator running multiple Klipper/Moonraker instances behind one host (for example several mainboards bridged through a single Raspberry Pi) had no way to reach any instance but the one on the default port.
