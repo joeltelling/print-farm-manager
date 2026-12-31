@@ -49,6 +49,8 @@ Returns all active printers (`is_active = 1`) ordered by name.
 
 `last_parts_per_plate` is the `parts_per_plate` from the most recent finished (or currently printing) job, the Fleet UI's fallback for the confirmed-qty input.
 
+`last_job_force_cancelled` is `1` when that same most recent job was force-cancelled from the Jobs page (`DELETE /api/jobs/:id?force=true`), otherwise `0` (`null` with no jobs). Set Ready never credits such a job, so the Fleet UI hides the count input and says no parts will be credited.
+
 `confirm_job_id`, `confirm_parts_per_plate`, and `confirm_credited` are set only on held printers whose next "N good" confirmation corrects an already-finished job (`null` otherwise, including while an uploading or printing job is pending). They name that job, its plate size, and what it currently contributes to its part (its net in `part_qty_ledger`: the full plate unless an operator already corrected it). The Fleet UI pre-fills the count with `confirm_credited` and sends `confirm_job_id` back as `job_id` on `set-ready` and `complete-and-decommission`. The job is chosen by `finishedConfirmTarget()` in `server/confirmCount.js`, the same rule those endpoints use.
 
 `has_active_job` is `1` if the printer currently has a job in `uploading` or `printing` status, `0` otherwise — used by the Fleet UI to show the OFFLINE-with-job confirmation buttons.
@@ -135,6 +137,8 @@ When the printer's last print is a finished job that was already credited, `conf
 - **Without `job_id`** (older clients, scripts): `confirmed_qty` is compared to the job's `parts_per_plate`, as before. Sending the same correction twice applies it twice.
 
 If the correction closes or reopens the part, its status follows. Omitting `confirmed_qty` leaves `completed_qty` unchanged.
+
+**Stopped on the printer screen:** when there is no finished job to correct and no `printing` job, Set Ready credits a `cancelled` job only if it is the print the printer was stopped on (`confirmCount.stoppedJobToCredit()`): the printer's newest cancelled job, not force-cancelled, with `finished_at` stamped, and with no newer job on that printer. A force-cancelled job, a job cancelled by closing its part or force-completing its project, and an older stopped job superseded by a newer one are never credited, whatever `confirmed_qty` says. The hold is still released.
 
 **Errors:** `404` printer not found; `409` `{ "error": "This printer's last print changed since the page loaded. Refresh and confirm the count again." }` when `job_id` no longer matches.
 
@@ -653,7 +657,7 @@ Single job with same joins, including `printer_is_held` and `printer_status`. `4
 
 Cancels a job. Returns `409` if status is not `queued` (only queued jobs can be cancelled).
 
-With `?force=true` (or `?force=1`), also cancels an `uploading` or `printing` job. This is the escape hatch for a stuck row, e.g. a printer that silently ignored the print-start command, leaving its job `printing` forever and blocking part deletion. Force-cancel updates only the job row (status `cancelled`, `finished_at` stamped): it never credits `completed_qty`, never clears a printer hold, and never contacts the printer. `finished` and `failed` jobs return `409` even with force.
+With `?force=true` (or `?force=1`), also cancels an `uploading` or `printing` job. This is the escape hatch for a stuck row, e.g. a printer that silently ignored the print-start command, leaving its job `printing` forever and blocking part deletion. Force-cancel sets the job to `cancelled` with `finished_at` stamped and `force_cancelled = 1`, holds the job's printer (`is_held = 1`), and records a `job_cancelled` printer event. It never credits `completed_qty`, never clears a printer hold, and never contacts the printer. The hold makes the operator check the bed before anything else dispatches there, and Set Ready never credits a force-cancelled job (see `set-ready`). A queued cancel does none of this. `finished` and `failed` jobs return `409` even with force.
 
 ```json
 { "success": true }

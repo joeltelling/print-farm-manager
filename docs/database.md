@@ -160,11 +160,14 @@ CREATE TABLE IF NOT EXISTS jobs (
                    -- queued | uploading | printing | finished | failed | cancelled
   started_at       INTEGER,
   finished_at      INTEGER,
-  created_at       INTEGER NOT NULL
+  created_at       INTEGER NOT NULL,
+  force_cancelled  INTEGER NOT NULL DEFAULT 0  -- 1 = force-cancelled from the Jobs page
 );
 ```
 
 `parts_per_plate` is snapshotted at dispatch time so changing the G-code record after dispatch doesn't retroactively affect in-flight jobs.
+
+`force_cancelled` is set by `DELETE /api/jobs/:id?force=true`. A force-cancelled job has the same `status = 'cancelled'` and stamped `finished_at` as a print stopped on the printer's screen, and this flag is what keeps Set Ready from crediting it (`confirmCount.stoppedJobToCredit()`). Added by migration on 2026-12-31; existing rows default to 0.
 
 ### printer_events
 

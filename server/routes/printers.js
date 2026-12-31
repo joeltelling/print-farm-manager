@@ -57,6 +57,8 @@ module.exports = (db, scheduler = null) => {
   // GET /api/printers — list active printers only
   // Includes last_parts_per_plate from the most recent job (finished/printing/failed/cancelled),
   // used by the Fleet UI to pre-fill the confirmed-qty input on held printers.
+  // Includes last_job_force_cancelled: 1 when that same most recent job was force-cancelled
+  // from the Jobs page. Set Ready never credits it, so the Fleet UI hides the count input.
   // Includes has_active_job — true when an uploading/printing job exists, used to
   // distinguish a held OFFLINE printer whose job is still running from one with no job.
   router.get('/', (req, res) => {
@@ -66,6 +68,10 @@ module.exports = (db, scheduler = null) => {
           WHERE j.printer_id = p.id AND j.status IN ('finished', 'printing', 'failed', 'cancelled')
           ORDER BY COALESCE(j.finished_at, j.started_at) DESC LIMIT 1
         ) AS last_parts_per_plate,
+        (SELECT j.force_cancelled FROM jobs j
+          WHERE j.printer_id = p.id AND j.status IN ('finished', 'printing', 'failed', 'cancelled')
+          ORDER BY COALESCE(j.finished_at, j.started_at) DESC LIMIT 1
+        ) AS last_job_force_cancelled,
         EXISTS(
           SELECT 1 FROM jobs j WHERE j.printer_id = p.id AND j.status IN ('uploading', 'printing')
         ) AS has_active_job,

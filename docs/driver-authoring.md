@@ -56,7 +56,11 @@ dropConnection(printerId)
     a printer is deleted or decommissioned. Without it, a cached client keeps
     reconnecting with the credentials it was created with until the server
     restarts, and a deleted row's client reconnects forever. Must be a no-op
-    for an id with no cached connection.
+    for an id with no cached connection. Make sure the client cannot come
+    back on its own: a library that auto-reconnects has to be told to stop
+    before it is closed (elegoo-centauri.js sets sdcp's AutoReconnect to
+    false, because sdcp's close handler reconnects otherwise), and a
+    connection attempt still in flight has to be discarded when it lands.
 ```
 
 ### The `printer` row

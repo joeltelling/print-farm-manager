@@ -69,7 +69,8 @@ beforeAll(() => {
       status          TEXT DEFAULT 'queued',
       started_at      INTEGER,
       finished_at     INTEGER,
-      created_at      INTEGER NOT NULL
+      created_at      INTEGER NOT NULL,
+      force_cancelled INTEGER NOT NULL DEFAULT 0
     );
     CREATE TABLE printer_models (
       model_id  TEXT PRIMARY KEY,

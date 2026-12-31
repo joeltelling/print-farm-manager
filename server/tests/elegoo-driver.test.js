@@ -148,6 +148,116 @@ describe('getStatus — OFFLINE handling', () => {
   });
 });
 
+// ─── Connection lifecycle ─────────────────────────────────────────────────────
+//
+// Real trigger: sdcp's socket 'close' handler reconnects unless AutoReconnect is
+// exactly false (node_modules/sdcp/SDCPPrinterWS.js 0.5.4), and dropConnection only
+// called Disconnect(). Every drop (a failed poll, a printer edit, delete, or
+// decommission) left a hidden client reconnecting every 5 s forever. And because
+// AutoReconnect was on before the first Connect, sdcp swallowed connection errors, so
+// getStatus for an unreachable printer never returned OFFLINE.
+
+describe('connection lifecycle', () => {
+  function connectedHandler(client) {
+    const calls = client.on.mock.calls.filter(([event]) => event === 'connected');
+    return calls.length ? calls[calls.length - 1][1] : null;
+  }
+
+  test('AutoReconnect is enabled only after the first connection succeeds', async () => {
+    let autoReconnectAtConnect;
+    mockClient.Connect.mockImplementationOnce(async () => { autoReconnectAtConnect = mockClient.AutoReconnect; });
+    mockClient.GetStatus.mockResolvedValueOnce({ Status: { PrintInfo: { Status: 0 } } });
+
+    await elegoo.getStatus(nextPrinter());
+
+    expect(autoReconnectAtConnect).not.toBe(5000);
+    expect(mockClient.AutoReconnect).toBe(5000);
+  });
+
+  test('dropConnection turns AutoReconnect off before disconnecting', async () => {
+    const printer = nextPrinter();
+    mockClient.GetStatus.mockResolvedValueOnce({ Status: { PrintInfo: { Status: 0 } } });
+    await elegoo.getStatus(printer);
+
+    let autoReconnectAtDisconnect;
+    mockClient.Disconnect.mockImplementationOnce(() => { autoReconnectAtDisconnect = mockClient.AutoReconnect; });
+    elegoo.dropConnection(printer.id);
+
+    expect(autoReconnectAtDisconnect).toBe(false);
+    expect(mockClient.Disconnect).toHaveBeenCalledTimes(1);
+  });
+
+  test('a failed poll stops the dropped client from reconnecting', async () => {
+    const printer = nextPrinter();
+    mockClient.GetStatus.mockResolvedValueOnce({ Status: { PrintInfo: { Status: 0 } } });
+    await elegoo.getStatus(printer);
+
+    mockClient.GetStatus.mockRejectedValueOnce(new Error('WebSocket closed'));
+    await elegoo.getStatus(printer);
+
+    expect(mockClient.AutoReconnect).toBe(false);
+  });
+
+  test('a reconnect that lands after the drop is closed again', async () => {
+    const printer = nextPrinter();
+    mockClient.GetStatus.mockResolvedValueOnce({ Status: { PrintInfo: { Status: 0 } } });
+    await elegoo.getStatus(printer);
+    elegoo.dropConnection(printer.id);
+    mockClient.Disconnect.mockClear();
+
+    connectedHandler(mockClient)(); // sdcp fires 'connected' from an already-scheduled reconnect
+    expect(mockClient.Disconnect).toHaveBeenCalledTimes(1);
+  });
+
+  test('a connection attempt that never settles returns OFFLINE and is shut down', async () => {
+    jest.useFakeTimers();
+    try {
+      mockClient.Connect.mockImplementationOnce(() => new Promise(() => {}));
+      const pendingStatus = elegoo.getStatus(nextPrinter());
+      await jest.advanceTimersByTimeAsync(8000);
+      const result = await pendingStatus;
+
+      expect(result.status).toBe('OFFLINE');
+      expect(mockClient.AutoReconnect).toBe(false);
+      expect(mockClient.Disconnect).toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test('concurrent callers share one connection attempt', async () => {
+    const printer = nextPrinter();
+    let finishConnect;
+    mockClient.Connect.mockImplementationOnce(() => new Promise(r => { finishConnect = r; }));
+    mockClient.GetStatus.mockResolvedValue({ Status: { PrintInfo: { Status: 0 } } });
+
+    const a = elegoo.getStatus(printer);
+    const b = elegoo.checkIfPrinting(printer);
+    finishConnect();
+    await Promise.all([a, b]);
+
+    expect(SDCPPrinterWS).toHaveBeenCalledTimes(1);
+  });
+
+  test('a printer dropped while connecting discards that connection', async () => {
+    const printer = nextPrinter();
+    let finishConnect;
+    mockClient.Connect.mockImplementationOnce(() => new Promise(r => { finishConnect = r; }));
+
+    const first = elegoo.getStatus(printer);
+    elegoo.dropConnection(printer.id); // e.g. the operator edited the printer's IP
+    finishConnect();
+
+    expect((await first).status).toBe('OFFLINE');
+    expect(mockClient.AutoReconnect).toBe(false);
+
+    // The next poll builds a fresh client instead of reusing the discarded one.
+    mockClient.GetStatus.mockResolvedValueOnce({ Status: { PrintInfo: { Status: 0 } } });
+    expect((await elegoo.getStatus(printer)).status).toBe('IDLE');
+    expect(SDCPPrinterWS).toHaveBeenCalledTimes(2);
+  });
+});
+
 // ─── uploadAndPrint ───────────────────────────────────────────────────────────
 
 describe('uploadAndPrint', () => {

@@ -30,7 +30,10 @@ beforeAll(() => {
       created_at INTEGER, updated_at INTEGER);
     CREATE TABLE jobs (id INTEGER PRIMARY KEY, part_id INTEGER, printer_id INTEGER,
       gcode_id INTEGER, parts_per_plate INTEGER, status TEXT DEFAULT 'queued',
-      started_at INTEGER, finished_at INTEGER, created_at INTEGER);
+      started_at INTEGER, finished_at INTEGER, created_at INTEGER,
+      force_cancelled INTEGER DEFAULT 0);
+    CREATE TABLE printer_events (id INTEGER PRIMARY KEY AUTOINCREMENT, printer_id INTEGER NOT NULL,
+      event_type TEXT NOT NULL, note TEXT, created_at INTEGER NOT NULL);
   `);
 
   app = express();
@@ -44,6 +47,7 @@ beforeEach(() => {
   db.prepare('DELETE FROM parts').run();
   db.prepare('DELETE FROM projects').run();
   db.prepare('DELETE FROM printers').run();
+  db.prepare('DELETE FROM printer_events').run();
   db.prepare(`INSERT INTO printers (id, name, ip, model, status, is_held, created_at)
     VALUES (1, 'P1', '192.168.1.1', 'p1s', 'FINISHED', 1, ?)`).run(now);
   db.prepare(`INSERT INTO projects (id, name, created_at, updated_at) VALUES (1, 'Proj', ?, ?)`).run(now, now);
@@ -120,6 +124,37 @@ describe('DELETE /api/jobs/:id?force=true', () => {
     const id = insertJob('printing');
     await request(app).delete(`/api/jobs/${id}?force=true`);
     expect(db.prepare('SELECT is_held FROM printers WHERE id = 1').get().is_held).toBe(1);
+  });
+
+  // Regression: force-cancel left a job that looked exactly like a print stopped on the
+  // printer's screen (cancelled, finished_at stamped), and Set Ready credited it. The
+  // flag is what confirmCount.stoppedJobToCredit checks.
+  test('marks the job force_cancelled', async () => {
+    const id = insertJob('uploading');
+    await request(app).delete(`/api/jobs/${id}?force=true`);
+    expect(db.prepare('SELECT force_cancelled FROM jobs WHERE id = ?').get(id).force_cancelled).toBe(1);
+  });
+
+  // Regression: with the job row gone, nothing held the printer, so the scheduler could
+  // dispatch the next job onto a bed that still had a print on it.
+  test('holds an unheld printer and records why', async () => {
+    db.prepare('UPDATE printers SET is_held = 0, status = ? WHERE id = 1').run('IDLE');
+    const id = insertJob('printing');
+    await request(app).delete(`/api/jobs/${id}?force=true`);
+    expect(db.prepare('SELECT is_held FROM printers WHERE id = 1').get().is_held).toBe(1);
+    const ev = db.prepare('SELECT event_type, note FROM printer_events WHERE printer_id = 1').all();
+    expect(ev).toHaveLength(1);
+    expect(ev[0].event_type).toBe('job_cancelled');
+    expect(ev[0].note).toMatch(new RegExp(`Job ${id} force-cancelled`));
+  });
+
+  test('a queued cancel neither holds the printer nor flags the job', async () => {
+    db.prepare('UPDATE printers SET is_held = 0 WHERE id = 1').run();
+    const id = insertJob('queued');
+    await request(app).delete(`/api/jobs/${id}`);
+    expect(db.prepare('SELECT is_held FROM printers WHERE id = 1').get().is_held).toBe(0);
+    expect(db.prepare('SELECT force_cancelled FROM jobs WHERE id = ?').get(id).force_cancelled).toBe(0);
+    expect(db.prepare('SELECT COUNT(*) AS n FROM printer_events').get().n).toBe(0);
   });
 
   test('409 even with force for a finished job', async () => {

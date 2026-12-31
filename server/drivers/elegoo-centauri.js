@@ -12,10 +12,37 @@
 const SDCPPrinterWS = require('sdcp/SDCPPrinterWS');
 const path = require('path');
 
-// Map of printer.id → SDCPPrinterWS instance
+// Map of printer.id → connected SDCPPrinterWS instance
 const connections = new Map();
 
+// Map of printer.id → { promise, dropped } for a connection attempt still in progress.
+// Concurrent callers (a poll tick and a dispatch) share one attempt instead of each
+// opening a client, and dropConnection can cancel an attempt that has not landed yet.
+const pending = new Map();
+
+// Time between automatic reconnect attempts once a connection has been established.
+const RECONNECT_INTERVAL_MS = 5000;
+
+// Upper bound on one connection attempt. Must exceed the sdcp WebSocket handshake
+// timeout (5 s, hard-coded in SDCPPrinterWS) plus the UDP discovery round trip on a
+// LAN, and stay near the ~8 s getStatus budget in docs/driver-authoring.md. Without it,
+// an unreachable printer leaves Connect() pending forever (sdcp's discovery broadcast
+// has no timeout of its own), so getStatus never returns OFFLINE.
+const CONNECT_TIMEOUT_MS = 8000;
+
 // ─── Connection management ────────────────────────────────────────────────────
+
+// Stops a client for good. sdcp's socket 'close' handler reconnects unless
+// AutoReconnect is exactly false, so Disconnect() alone leaves a dropped client
+// reconnecting every RECONNECT_INTERVAL_MS forever (a deleted, edited, or unreachable
+// printer kept one hidden client per drop). A reconnect timer that was already
+// scheduled still fires once, so a connection that lands after this is closed too.
+// Source: node_modules/sdcp/SDCPPrinterWS.js 0.5.4 (AutoReconnect setter, Connect, close handler).
+function shutdownClient(client) {
+  try { client.AutoReconnect = false; } catch (_) {}
+  try { client.on?.('connected', () => { try { client.Disconnect?.(); } catch (_) {} }); } catch (_) {}
+  try { client.Disconnect?.(); } catch (_) {}
+}
 
 // Returns a connected SDCPPrinterWS for the given printer DB row.
 // Creates and connects a new instance if one doesn't exist yet.
@@ -23,12 +50,25 @@ async function getConnection(printer) {
   if (connections.has(printer.id)) {
     return connections.get(printer.id);
   }
+  if (pending.has(printer.id)) {
+    return pending.get(printer.id).promise;
+  }
 
+  const attempt = { dropped: false };
+  attempt.promise = connect(printer, attempt).finally(() => {
+    if (pending.get(printer.id) === attempt) pending.delete(printer.id);
+  });
+  pending.set(printer.id, attempt);
+  return attempt.promise;
+}
+
+async function connect(printer, attempt) {
+  // AutoReconnect stays off until the first connection succeeds. With it on, sdcp
+  // swallows connection errors and keeps retrying, so Connect() would never reject
+  // for a printer that is off or has the wrong IP.
   const client = new SDCPPrinterWS({
     MainboardIP: printer.ip,
   });
-
-  client.AutoReconnect = 5000; // reconnect every 5s on drop
 
   client.on('disconnected', () => {
     if (process.env.DEBUG_ELEGOO) console.log(`[elegoo] ${printer.name} disconnected`);
@@ -42,18 +82,46 @@ async function getConnection(printer) {
     if (process.env.DEBUG_ELEGOO) console.warn(`[elegoo] ${printer.name} error:`, err?.message || err);
   });
 
-  await client.Connect(printer.ip);
+  let timer;
+  try {
+    await Promise.race([
+      client.Connect(printer.ip),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`connect timed out after ${CONNECT_TIMEOUT_MS} ms`)), CONNECT_TIMEOUT_MS);
+      }),
+    ]);
+  } catch (err) {
+    shutdownClient(client);
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+
+  // The printer was edited, deleted, or decommissioned while this attempt was in flight:
+  // its connection details may be stale. Discard it; the next poll connects afresh.
+  if (attempt.dropped) {
+    shutdownClient(client);
+    throw new Error('connection dropped while connecting');
+  }
+
+  client.AutoReconnect = RECONNECT_INTERVAL_MS;
   connections.set(printer.id, client);
   console.log(`[elegoo] Connected to ${printer.name} (${printer.ip})`);
   return client;
 }
 
-// Remove a connection from the pool (called when a printer is unreachable)
+// Remove a connection from the pool and stop it from reconnecting (called when a
+// printer is unreachable, edited, deleted, or decommissioned).
 function dropConnection(printerId) {
   const client = connections.get(printerId);
   if (client) {
-    try { client.Disconnect?.(); } catch (_) {}
+    shutdownClient(client);
     connections.delete(printerId);
+  }
+  const attempt = pending.get(printerId);
+  if (attempt) {
+    attempt.dropped = true;
+    pending.delete(printerId);
   }
 }
 

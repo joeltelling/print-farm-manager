@@ -82,4 +82,34 @@ function applyConfirmedCount(db, { job, printer, confirmedQty, total, via, now =
   return { part, delta, credited };
 }
 
-module.exports = { finishedConfirmTarget, parseJobId, jobIdMismatch, applyConfirmedCount, JOB_CHANGED_ERROR };
+// The cancelled job Set Ready may credit as good, or null. A cancelled job is creditable
+// only when it is the print the printer was stopped on from its own screen
+// (scheduler._handlePrinterStopped): the real-world event is a plate that physically
+// printed and that the operator now confirms. Three kinds of cancelled row never printed
+// to completion and must never be credited:
+//
+//   force-cancelled   the operator cleared a stuck row from the Jobs page
+//                     (force_cancelled = 1). It may never have reached the printer.
+//   no finished_at    cancelled by closing its part or force-completing its project,
+//                     usually a stalled upload. Stopped-on-screen jobs always stamp it.
+//   not the latest    an older stopped job, superseded by a newer job on the same
+//                     printer. The operator is confirming that newer job, not this one.
+//
+// Only the printer's newest cancelled job is considered. If it fails any rule, nothing
+// is credited: an older cancelled job is never reached by falling through.
+function stoppedJobToCredit(db, printerId) {
+  const job = db.prepare(`
+    SELECT * FROM jobs WHERE printer_id = ? AND status = 'cancelled'
+    ORDER BY finished_at DESC LIMIT 1
+  `).get(printerId);
+  if (!job || job.force_cancelled === 1 || job.finished_at == null) return null;
+
+  const newer = db.prepare(`
+    SELECT 1 FROM jobs WHERE printer_id = ? AND id != ? AND created_at > ? LIMIT 1
+  `).get(printerId, job.id, job.created_at);
+  return newer ? null : job;
+}
+
+module.exports = {
+  finishedConfirmTarget, stoppedJobToCredit, parseJobId, jobIdMismatch, applyConfirmedCount, JOB_CHANGED_ERROR,
+};
