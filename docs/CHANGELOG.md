@@ -16,6 +16,9 @@ The same defense-in-depth now covers the one other place a stored `gcodes.filena
 - `server/tests/projects-duplicate.test.js`: a traversal `filename` on a source G-code cannot place the duplicate's copy outside `GCODE_DIR`.
 - `docs/api.md`: upload filename and limit behavior, with the `400` error bodies.
 - `docs/server.md`: the gcodes factory's `options` argument.
+
+---
+
 ## 2026-12-31: lockfile refresh for the remaining security advisories
 
 Clears the open Dependabot alerts that only needed a newer patch release inside the existing version ranges. No `package.json` ranges change, so nothing new is installed beyond the patched versions.
@@ -68,6 +71,8 @@ Verified with the full server suite and a client build. The new tests fail again
 - `server/tests/scheduler-file.test.js`: an upload landing after force-cancel now expects the hold and notification.
 - `server/tests/set-ready-stopped-guard.test.js`: new source-level guard that set-ready picks a stopped job only through `stoppedJobToCredit()` (server/index.js cannot be imported in a test).
 - `docs/api.md`, `docs/database.md`, `docs/web-app.md`, `docs/driver-authoring.md`, `docs/multi-brand.md`: mark-job-failure's job selection, the Centauri connection notes and sdcp patch, force-cancel, Set Ready's cancelled-job rule, the new column and field, and the `dropConnection` requirement that a client cannot come back on its own.
+
+---
 
 ## 2026-12-31: dependency security pass, including the react-router v7 upgrade
 

@@ -246,7 +246,7 @@ module.exports = (db, scheduler = null) => {
           const srcPath     = path.join(GCODE_DIR, srcBasename);
           // gcodes.filename is display text, but it ends up in a disk path here. Basename it
           // so a crafted or legacy row (for example a restored backup carrying
-          // '../../evil.gcode') cannot make the copy land outside GCODE_DIR.
+          // '../../../evil.gcode') cannot make the copy land outside GCODE_DIR.
           const newBasename = `${now}_dup${gcode.id}_${path.basename(gcode.filename)}`;
           let   newFilepath = newBasename;
 
